@@ -167,6 +167,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
             case "new-message": {
               const msg = payload.data?.message;
               const isOutbound =
+                Boolean(payload.data?.isDraft) ||
                 Boolean(payload.data?.isSent) ||
                 Boolean(msg?.isSent) ||
                 payload.data?.folderSpecialUse === "\\Sent" ||

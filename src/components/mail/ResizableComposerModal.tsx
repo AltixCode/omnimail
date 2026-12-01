@@ -109,39 +109,45 @@ export function ResizableComposerModal({
     window.addEventListener("mouseup", handleMouseUp);
   };
 
+  useEffect(() => {
+    if (!isOpen) {
+      setIsMinimized(false);
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
-  // Minimized floating dock tab
-  if (isMinimized) {
-    return (
-      <div className="fixed bottom-0 right-8 z-50 bg-slate-900 text-white rounded-t-xl shadow-2xl border border-slate-700 w-72 flex items-center justify-between px-3.5 py-2.5 transition-all animate-in slide-in-from-bottom-3">
-        <span className="text-xs font-semibold truncate select-none">{title}</span>
-        <div className="flex items-center gap-1">
-          <button
-            onClick={() => setIsMinimized(false)}
-            className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition-colors"
-            title="Expand"
-          >
-            <Square className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-red-400 rounded hover:bg-slate-800 transition-colors"
-            title="Close"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/25 backdrop-blur-[1px] transition-opacity ${
-        isDraggingHandle ? "select-none cursor-grabbing" : ""
-      }`}
-    >
+    <>
+      {/* Minimized floating dock tab — keeps composer children mounted below */}
+      {isMinimized && (
+        <div className="fixed bottom-0 right-8 z-50 bg-slate-900 text-white rounded-t-xl shadow-2xl border border-slate-700 w-72 flex items-center justify-between px-3.5 py-2.5 transition-all animate-in slide-in-from-bottom-3">
+          <span className="text-xs font-semibold truncate select-none">{title}</span>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => setIsMinimized(false)}
+              className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition-colors"
+              title="Expand"
+            >
+              <Square className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onClose}
+              className="p-1 text-slate-400 hover:text-red-400 rounded hover:bg-slate-800 transition-colors"
+              title="Close"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/25 backdrop-blur-[1px] transition-opacity ${
+          isDraggingHandle ? "select-none cursor-grabbing" : ""
+        } ${isMinimized ? "hidden" : ""}`}
+        aria-hidden={isMinimized}
+      >
       <div
         ref={containerRef}
         style={
@@ -250,6 +256,7 @@ export function ResizableComposerModal({
           {children}
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

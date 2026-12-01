@@ -84,3 +84,74 @@ test("saveDraft creates a draft message in the Drafts folder and deleteDraft rem
   });
   assert.equal(afterDelete, null);
 });
+
+test("saveDraft preserves reply headers, updates/clears CC and BCC, and clears attachments when empty array is passed", async () => {
+  const user = await prisma.user.findFirst();
+  assert.ok(user);
+  const account = await prisma.mailAccount.findFirst({ where: { userId: user.id } });
+  assert.ok(account);
+
+  const replyDraft = await saveDraft(user.id, {
+    accountId: account.id,
+    to: ["sender@example.com"],
+    cc: ["cc1@example.com", "cc2@example.com"],
+    bcc: ["bcc1@example.com"],
+    subject: "Re: Project Sync",
+    bodyText: "Adding finance and legal on CC.",
+    bodyHtml: "<p>Adding finance and legal on CC.</p>",
+    inReplyTo: "<orig-msg@example.com>",
+    threadId: "<thread-1@example.com>",
+    attachments: [
+      {
+        filename: "notes.txt",
+        contentType: "text/plain",
+        size: 5,
+        content: Buffer.from("hello").toString("base64"),
+      },
+    ],
+  });
+
+  assert.equal(replyDraft.replyTo, "<orig-msg@example.com>");
+  assert.equal(replyDraft.threadId, "<thread-1@example.com>");
+  assert.deepEqual(JSON.parse(replyDraft.ccAddresses || "[]"), [
+    "cc1@example.com",
+    "cc2@example.com",
+  ]);
+  assert.deepEqual(JSON.parse(replyDraft.bccAddresses || "[]"), ["bcc1@example.com"]);
+  assert.equal(replyDraft.hasAttachments, true);
+  assert.equal(
+    await prisma.attachment.count({ where: { messageId: replyDraft.id } }),
+    1
+  );
+
+  // Update draft: add another CC, clear BCC, and remove all attachments via []
+  const updatedReplyDraft = await saveDraft(user.id, {
+    draftId: replyDraft.id,
+    accountId: account.id,
+    to: ["sender@example.com"],
+    cc: ["cc1@example.com", "cc2@example.com", "cc3@example.com"],
+    bcc: [],
+    subject: "Re: Project Sync",
+    bodyText: "Added cc3 and removed attachment.",
+    bodyHtml: "<p>Added cc3 and removed attachment.</p>",
+    inReplyTo: "<orig-msg@example.com>",
+    threadId: "<thread-1@example.com>",
+    attachments: [],
+  });
+
+  assert.deepEqual(JSON.parse(updatedReplyDraft.ccAddresses || "[]"), [
+    "cc1@example.com",
+    "cc2@example.com",
+    "cc3@example.com",
+  ]);
+  assert.equal(updatedReplyDraft.ccAddresses !== null, true);
+  assert.equal(updatedReplyDraft.bccAddresses, null);
+  assert.equal(updatedReplyDraft.hasAttachments, false);
+  assert.equal(
+    await prisma.attachment.count({ where: { messageId: replyDraft.id } }),
+    0
+  );
+
+  const deleted = await deleteDraft(user.id, replyDraft.id);
+  assert.deepEqual(deleted, { success: true });
+});

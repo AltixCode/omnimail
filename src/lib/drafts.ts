@@ -87,8 +87,8 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
 
     if (existing && existing.account.userId === userId) {
       // Update existing draft
-      // Delete old attachments if new ones are provided
-      if (params.attachments) {
+      // Delete old attachments whenever an attachments array is provided (including [] to clear)
+      if (Array.isArray(params.attachments)) {
         await prisma.attachment.deleteMany({
           where: { messageId: existing.id },
         });
@@ -138,6 +138,7 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
         accountId: updated.accountId,
         subject: updated.subject,
         date: updated.date.toISOString(),
+        isDraft: true,
       });
 
       return updated;
@@ -211,6 +212,7 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
     accountId: newDraft.accountId,
     subject: newDraft.subject,
     date: newDraft.date.toISOString(),
+    isDraft: true,
   });
 
   return newDraft;

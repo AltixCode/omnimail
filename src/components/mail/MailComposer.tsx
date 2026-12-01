@@ -52,6 +52,13 @@ import {
 } from "@/lib/email-quote";
 import { resolveReplyRecipients } from "@/lib/email-reply";
 import {
+  getComposerSessionKey,
+  getCleanRecipients,
+  mergeRecipientChips,
+  buildDraftFingerprint,
+  createDraftSaveCoordinator,
+} from "@/lib/composer-state";
+import {
   resolveEffectiveTimezone,
   getAllSupportedTimezones,
   getSchedulePresets,
@@ -222,6 +229,121 @@ export function MailComposer({
   const [editorVersion, setEditorVersion] = useState<number>(0);
 
   const editorRef = useRef<any>(null);
+
+  const sessionKey = getComposerSessionKey({
+    mode,
+    replyToMessageId: replyToMessage?.id,
+    draftMessageId: draftMessage?.id,
+    scheduledEmailId: scheduledEmail?.id,
+  });
+
+  const draftCoordinatorRef = useRef(
+    createDraftSaveCoordinator(mode === "draft" ? draftMessage?.id || null : null)
+  );
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevSessionKeyRef = useRef<string>(sessionKey);
+  const initializedMetaKeyRef = useRef<string | null>(null);
+  const initializedEditorKeyRef = useRef<string | null>(null);
+  const baselineAppliedKeyRef = useRef<string | null>(null);
+  const initMetaSnapshotRef = useRef<{
+    key: string;
+    accountId: string;
+    to: string[];
+    cc: string[];
+    bcc: string[];
+    subject: string;
+    attachments: AttachmentItem[];
+  } | null>(null);
+  const initEditorSnapshotRef = useRef<{
+    key: string;
+    bodyHtml: string;
+  } | null>(null);
+
+  const applyBaselineIfReady = useCallback((key: string) => {
+    if (baselineAppliedKeyRef.current === key) return;
+    const meta = initMetaSnapshotRef.current;
+    const ed = initEditorSnapshotRef.current;
+    if (meta && ed && meta.key === key && ed.key === key) {
+      baselineAppliedKeyRef.current = key;
+      draftCoordinatorRef.current.setBaselineFingerprint(
+        buildDraftFingerprint({
+          accountId: meta.accountId,
+          to: meta.to,
+          cc: meta.cc,
+          bcc: meta.bcc,
+          subject: meta.subject,
+          bodyHtml: ed.bodyHtml,
+          attachments: meta.attachments,
+        })
+      );
+    }
+  }, []);
+
+  const toInputRef = useRef<string>(toInput);
+  toInputRef.current = toInput;
+  const ccInputRef = useRef<string>(ccInput);
+  ccInputRef.current = ccInput;
+  const bccInputRef = useRef<string>(bccInput);
+  bccInputRef.current = bccInput;
+
+  const latestComposerStateRef = useRef({
+    selectedAccountId,
+    isSending,
+    toChips,
+    toInput,
+    ccChips,
+    ccInput,
+    bccChips,
+    bccInput,
+    subject,
+    attachments,
+    replyToMessage,
+  });
+  latestComposerStateRef.current = {
+    selectedAccountId,
+    isSending,
+    toChips,
+    toInput,
+    ccChips,
+    ccInput,
+    bccChips,
+    bccInput,
+    subject,
+    attachments,
+    replyToMessage,
+  };
+
+  // Reset draft coordinator and initialization guards only when switching to a genuinely new composer session
+  useEffect(() => {
+    if (prevSessionKeyRef.current !== sessionKey) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      const nextDraftId = mode === "draft" ? draftMessage?.id || null : null;
+      draftCoordinatorRef.current.reset(nextDraftId);
+      setDraftId(nextDraftId);
+      setDraftStatus("idle");
+      setLastDraftSavedAt(null);
+      initializedMetaKeyRef.current = null;
+      initializedEditorKeyRef.current = null;
+      baselineAppliedKeyRef.current = null;
+      initMetaSnapshotRef.current = null;
+      initEditorSnapshotRef.current = null;
+      prevSessionKeyRef.current = sessionKey;
+    }
+  }, [sessionKey, mode, draftMessage?.id]);
+
+  // Cancel any pending auto-save timer and ignore in-flight draft saves on unmount
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      draftCoordinatorRef.current.invalidate();
+    };
+  }, []);
 
   // Fetch contacts for auto-complete and hydrate from local cache
   useEffect(() => {
@@ -396,150 +518,232 @@ export function MailComposer({
     editorRef.current = editor;
   }, [editor]);
 
-  // Edit scheduled message initialization
+  // Edit scheduled message initialization (runs once per sessionKey)
   useEffect(() => {
     if (mode !== "edit-scheduled" || !scheduledEmail) return;
 
-    if (scheduledEmail.accountId) {
-      setSelectedAccountId(scheduledEmail.accountId);
-    }
-    if (scheduledEmail.subject) {
-      setSubject(scheduledEmail.subject);
-    }
-    if (scheduledEmail.toAddresses) {
-      try {
-        const parsed = JSON.parse(scheduledEmail.toAddresses);
-        if (Array.isArray(parsed)) setToChips(parsed);
-        else if (typeof parsed === "string") setToChips([parsed]);
-      } catch {
-        setToChips(scheduledEmail.toAddresses.split(",").map((s) => s.trim()).filter(Boolean));
+    if (initializedMetaKeyRef.current !== sessionKey) {
+      initializedMetaKeyRef.current = sessionKey;
+
+      const nextAccountId = scheduledEmail.accountId || selectedAccountId;
+      const nextSubject = scheduledEmail.subject || "";
+      let nextTo: string[] = [];
+      let nextCc: string[] = [];
+      let nextBcc: string[] = [];
+      let nextAttachments: AttachmentItem[] = [];
+
+      if (scheduledEmail.accountId) {
+        setSelectedAccountId(scheduledEmail.accountId);
       }
-    }
-    if (scheduledEmail.ccAddresses) {
-      try {
-        const parsed = JSON.parse(scheduledEmail.ccAddresses);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setCcChips(parsed);
-          setShowCcBcc(true);
+      if (scheduledEmail.subject) {
+        setSubject(scheduledEmail.subject);
+      }
+      if (scheduledEmail.toAddresses) {
+        try {
+          const parsed = JSON.parse(scheduledEmail.toAddresses);
+          if (Array.isArray(parsed)) nextTo = parsed;
+          else if (typeof parsed === "string") nextTo = [parsed];
+        } catch {
+          nextTo = scheduledEmail.toAddresses.split(",").map((s) => s.trim()).filter(Boolean);
         }
-      } catch {}
-    }
-    if (scheduledEmail.bccAddresses) {
-      try {
-        const parsed = JSON.parse(scheduledEmail.bccAddresses);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setBccChips(parsed);
-          setShowCcBcc(true);
-        }
-      } catch {}
-    }
-    if (scheduledEmail.attachments && scheduledEmail.attachments.length > 0) {
-      setAttachments(
-        scheduledEmail.attachments.map((a: any) => ({
+        setToChips(nextTo);
+      }
+      if (scheduledEmail.ccAddresses) {
+        try {
+          const parsed = JSON.parse(scheduledEmail.ccAddresses);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            nextCc = parsed;
+            setCcChips(parsed);
+            setShowCcBcc(true);
+          }
+        } catch {}
+      }
+      if (scheduledEmail.bccAddresses) {
+        try {
+          const parsed = JSON.parse(scheduledEmail.bccAddresses);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            nextBcc = parsed;
+            setBccChips(parsed);
+            setShowCcBcc(true);
+          }
+        } catch {}
+      }
+      if (scheduledEmail.attachments && scheduledEmail.attachments.length > 0) {
+        nextAttachments = scheduledEmail.attachments.map((a: any) => ({
           filename: a.filename,
           contentType: a.contentType,
           size: a.size,
           content: a.dataBase64 || a.content || "",
-        }))
-      );
-    }
-    if (scheduledEmail.timezone) {
-      setScheduleTimezone(scheduledEmail.timezone);
-    }
-    if (scheduledEmail.scheduledAt) {
-      const targetDate = new Date(scheduledEmail.scheduledAt);
-      const wall = getWallClockInTimezone(targetDate, scheduledEmail.timezone || scheduleTimezone);
-      const yyyy = wall.year;
-      const mm = String(wall.month).padStart(2, "0");
-      const dd = String(wall.day).padStart(2, "0");
-      const hh = String(wall.hour).padStart(2, "0");
-      const min = String(wall.minute).padStart(2, "0");
-      setScheduleDate(`${yyyy}-${mm}-${dd}`);
-      setScheduleTime(`${hh}:${min}`);
+        }));
+        setAttachments(nextAttachments);
+      }
+      if (scheduledEmail.timezone) {
+        setScheduleTimezone(scheduledEmail.timezone);
+      }
+      if (scheduledEmail.scheduledAt) {
+        const targetDate = new Date(scheduledEmail.scheduledAt);
+        const wall = getWallClockInTimezone(targetDate, scheduledEmail.timezone || scheduleTimezone);
+        const yyyy = wall.year;
+        const mm = String(wall.month).padStart(2, "0");
+        const dd = String(wall.day).padStart(2, "0");
+        const hh = String(wall.hour).padStart(2, "0");
+        const min = String(wall.minute).padStart(2, "0");
+        setScheduleDate(`${yyyy}-${mm}-${dd}`);
+        setScheduleTime(`${hh}:${min}`);
+      }
+
+      initMetaSnapshotRef.current = {
+        key: sessionKey,
+        accountId: nextAccountId,
+        to: nextTo,
+        cc: nextCc,
+        bcc: nextBcc,
+        subject: nextSubject,
+        attachments: nextAttachments,
+      };
+      applyBaselineIfReady(sessionKey);
     }
 
-    if (editor) {
+    if (editor && initializedEditorKeyRef.current !== sessionKey) {
+      initializedEditorKeyRef.current = sessionKey;
       editor.commands.setContent(scheduledEmail.bodyHtml || scheduledEmail.bodyText || "");
+      initEditorSnapshotRef.current = {
+        key: sessionKey,
+        bodyHtml: cleanRedundantListMarkers(editor.getHTML()),
+      };
+      applyBaselineIfReady(sessionKey);
     }
-  }, [mode, scheduledEmail, editor]);
+  }, [mode, scheduledEmail, editor, sessionKey, selectedAccountId, scheduleTimezone, applyBaselineIfReady]);
 
-  // Handle draft message initialization
+  // Handle draft message initialization (runs once per sessionKey)
   useEffect(() => {
     if (mode !== "draft" || !draftMessage) return;
 
-    if (draftMessage.id) setDraftId(draftMessage.id);
-    if (draftMessage.accountId) setSelectedAccountId(draftMessage.accountId);
-    if (draftMessage.subject) setSubject(draftMessage.subject);
+    if (initializedMetaKeyRef.current !== sessionKey) {
+      initializedMetaKeyRef.current = sessionKey;
 
-    if (draftMessage.toAddresses) {
-      try {
-        const parsed = JSON.parse(draftMessage.toAddresses);
-        if (Array.isArray(parsed)) setToChips(parsed);
-        else if (typeof parsed === "string") setToChips([parsed]);
-      } catch {
-        setToChips(draftMessage.toAddresses.split(/[,;]/).map((s) => s.trim()).filter(Boolean));
+      const nextAccountId = draftMessage.accountId || selectedAccountId;
+      const nextSubject = draftMessage.subject || "";
+      let nextTo: string[] = [];
+      let nextCc: string[] = [];
+      let nextBcc: string[] = [];
+      let nextAttachments: AttachmentItem[] = [];
+
+      if (draftMessage.id) {
+        setDraftId(draftMessage.id);
+        draftCoordinatorRef.current.setDraftId(draftMessage.id);
       }
-    }
-    if (draftMessage.ccAddresses) {
-      try {
-        const parsed = JSON.parse(draftMessage.ccAddresses);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setCcChips(parsed);
-          setShowCcBcc(true);
+      if (draftMessage.accountId) setSelectedAccountId(draftMessage.accountId);
+      if (draftMessage.subject) setSubject(draftMessage.subject);
+
+      if (draftMessage.toAddresses) {
+        try {
+          const parsed = JSON.parse(draftMessage.toAddresses);
+          if (Array.isArray(parsed)) nextTo = parsed;
+          else if (typeof parsed === "string") nextTo = [parsed];
+        } catch {
+          nextTo = draftMessage.toAddresses.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
         }
-      } catch {}
-    }
-    if (draftMessage.bccAddresses) {
-      try {
-        const parsed = JSON.parse(draftMessage.bccAddresses);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setBccChips(parsed);
-          setShowCcBcc(true);
-        }
-      } catch {}
-    }
-    if (draftMessage.attachments && draftMessage.attachments.length > 0) {
-      setAttachments(
-        draftMessage.attachments.map((a: any) => ({
+        setToChips(nextTo);
+      }
+      if (draftMessage.ccAddresses) {
+        try {
+          const parsed = JSON.parse(draftMessage.ccAddresses);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            nextCc = parsed;
+            setCcChips(parsed);
+            setShowCcBcc(true);
+          }
+        } catch {}
+      }
+      if (draftMessage.bccAddresses) {
+        try {
+          const parsed = JSON.parse(draftMessage.bccAddresses);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            nextBcc = parsed;
+            setBccChips(parsed);
+            setShowCcBcc(true);
+          }
+        } catch {}
+      }
+      if (draftMessage.attachments && draftMessage.attachments.length > 0) {
+        nextAttachments = draftMessage.attachments.map((a: any) => ({
           filename: a.filename,
           contentType: a.contentType,
           size: a.size,
           content: a.dataBase64 || a.content || "",
-        }))
-      );
-    }
-    if (editor) {
-      editor.commands.setContent(draftMessage.bodyHtml || draftMessage.bodyText || "");
-    }
-  }, [mode, draftMessage, editor]);
-
-  // Handle reply / forward defaults
-  useEffect(() => {
-    if (!replyToMessage) return;
-
-    if (mode === "reply" || mode === "reply-all") {
-      const userEmails = accounts.map((a) => a.emailAddress).filter(Boolean);
-      const resolved = resolveReplyRecipients({
-        targetMessage: replyToMessage,
-        threadMessages,
-        userEmails,
-      });
-
-      if (mode === "reply") {
-        setToChips(resolved.toAddress ? [resolved.toAddress] : []);
-        setCcChips([]);
-      } else {
-        setToChips(resolved.replyAllTo);
-        setCcChips(resolved.replyAllCc);
-        if (resolved.replyAllCc.length > 0) setShowCcBcc(true);
+        }));
+        setAttachments(nextAttachments);
       }
 
-      const cleanSubj = replyToMessage.subject || "";
-      setSubject(cleanSubj.toLowerCase().startsWith("re:") ? cleanSubj : `Re: ${cleanSubj}`);
-      setIncludeQuote(true);
-      setShowQuotedPreview(false);
+      initMetaSnapshotRef.current = {
+        key: sessionKey,
+        accountId: nextAccountId,
+        to: nextTo,
+        cc: nextCc,
+        bcc: nextBcc,
+        subject: nextSubject,
+        attachments: nextAttachments,
+      };
+      applyBaselineIfReady(sessionKey);
+    }
 
-      if (editor) {
+    if (editor && initializedEditorKeyRef.current !== sessionKey) {
+      initializedEditorKeyRef.current = sessionKey;
+      editor.commands.setContent(draftMessage.bodyHtml || draftMessage.bodyText || "");
+      initEditorSnapshotRef.current = {
+        key: sessionKey,
+        bodyHtml: cleanRedundantListMarkers(editor.getHTML()),
+      };
+      applyBaselineIfReady(sessionKey);
+    }
+  }, [mode, draftMessage, editor, sessionKey, selectedAccountId, applyBaselineIfReady]);
+
+  // Handle reply / forward defaults (runs once per sessionKey — immune to accounts/threadMessages reference churn)
+  useEffect(() => {
+    if (!replyToMessage) return;
+    if (mode !== "reply" && mode !== "reply-all" && mode !== "forward") return;
+
+    if (mode === "reply" || mode === "reply-all") {
+      if (initializedMetaKeyRef.current !== sessionKey) {
+        initializedMetaKeyRef.current = sessionKey;
+
+        const userEmails = accounts.map((a) => a.emailAddress).filter(Boolean);
+        const resolved = resolveReplyRecipients({
+          targetMessage: replyToMessage,
+          threadMessages,
+          userEmails,
+        });
+
+        const nextTo = mode === "reply"
+          ? (resolved.toAddress ? [resolved.toAddress] : [])
+          : resolved.replyAllTo;
+        const nextCc = mode === "reply" ? [] : resolved.replyAllCc;
+
+        setToChips(nextTo);
+        setCcChips(nextCc);
+        if (mode === "reply-all" && nextCc.length > 0) setShowCcBcc(true);
+
+        const cleanSubj = replyToMessage.subject || "";
+        const nextSubject = cleanSubj.toLowerCase().startsWith("re:") ? cleanSubj : `Re: ${cleanSubj}`;
+        setSubject(nextSubject);
+        setIncludeQuote(true);
+        setShowQuotedPreview(false);
+
+        initMetaSnapshotRef.current = {
+          key: sessionKey,
+          accountId: selectedAccountId,
+          to: nextTo,
+          cc: nextCc,
+          bcc: [],
+          subject: nextSubject,
+          attachments: [],
+        };
+        applyBaselineIfReady(sessionKey);
+      }
+
+      if (editor && initializedEditorKeyRef.current !== sessionKey) {
+        initializedEditorKeyRef.current = sessionKey;
         if (initialBody && initialBody.trim()) {
           const bodyHtml = initialBody
             .split("\n")
@@ -551,12 +755,33 @@ export function MailComposer({
           editor.commands.setContent("<p></p>");
           editor.commands.focus();
         }
+        initEditorSnapshotRef.current = {
+          key: sessionKey,
+          bodyHtml: cleanRedundantListMarkers(editor.getHTML()),
+        };
+        applyBaselineIfReady(sessionKey);
       }
     } else if (mode === "forward") {
-      const cleanSubj = replyToMessage.subject || "";
-      setSubject(cleanSubj.toLowerCase().startsWith("fwd:") ? cleanSubj : `Fwd: ${cleanSubj}`);
+      if (initializedMetaKeyRef.current !== sessionKey) {
+        initializedMetaKeyRef.current = sessionKey;
+        const cleanSubj = replyToMessage.subject || "";
+        const nextSubject = cleanSubj.toLowerCase().startsWith("fwd:") ? cleanSubj : `Fwd: ${cleanSubj}`;
+        setSubject(nextSubject);
 
-      if (editor) {
+        initMetaSnapshotRef.current = {
+          key: sessionKey,
+          accountId: selectedAccountId,
+          to: [],
+          cc: [],
+          bcc: [],
+          subject: nextSubject,
+          attachments: [],
+        };
+        applyBaselineIfReady(sessionKey);
+      }
+
+      if (editor && initializedEditorKeyRef.current !== sessionKey) {
+        initializedEditorKeyRef.current = sessionKey;
         const dateStr = formatQuoteDate(replyToMessage.date);
         const senderStr = formatSenderString(replyToMessage.fromName, replyToMessage.fromAddress);
         const inner = sanitizeForQuoting(replyToMessage.bodyHtml, replyToMessage.bodyText);
@@ -579,23 +804,14 @@ export function MailComposer({
         `;
         editor.commands.setContent(fwdHtml);
         editor.commands.focus(initialBody && initialBody.trim() ? "end" : "start");
+        initEditorSnapshotRef.current = {
+          key: sessionKey,
+          bodyHtml: cleanRedundantListMarkers(editor.getHTML()),
+        };
+        applyBaselineIfReady(sessionKey);
       }
     }
-  }, [replyToMessage, mode, editor, initialBody, accounts, threadMessages]);
-
-  const getCleanRecipients = (chips: string[], currentInput: string) => {
-    const list = [...chips];
-    if (currentInput.trim()) {
-      const parts = currentInput.split(/[,;]/);
-      for (const part of parts) {
-        const clean = part.trim().replace(/^<|>$/g, "").replace(/[,;]/g, "");
-        if (clean && !list.includes(clean)) {
-          list.push(clean);
-        }
-      }
-    }
-    return list;
-  };
+  }, [replyToMessage, mode, editor, initialBody, accounts, threadMessages, sessionKey, selectedAccountId, applyBaselineIfReady]);
 
   const getSuggestions = (field: "to" | "cc" | "bcc") => {
     const inputVal = field === "to" ? toInput : field === "cc" ? ccInput : bccInput;
@@ -618,30 +834,24 @@ export function MailComposer({
     field: "to" | "cc" | "bcc",
     val: string,
     setInput: React.Dispatch<React.SetStateAction<string>>,
-    chips: string[],
+    inputRef: React.MutableRefObject<string>,
     setChips: React.Dispatch<React.SetStateAction<string[]>>
   ) => {
     if (val.includes(",") || val.includes(";")) {
       const parts = val.split(/[,;]/);
       const endsWithDelim = val.endsWith(",") || val.endsWith(";");
       const completedParts = endsWithDelim ? parts : parts.slice(0, -1);
-      const remainder = endsWithDelim ? "" : parts[parts.length - 1];
+      const remainder = (endsWithDelim ? "" : parts[parts.length - 1]) || "";
 
-      const toAdd: string[] = [];
-      for (const part of completedParts) {
-        const clean = part.trim().replace(/^<|>$/g, "");
-        if (clean && !chips.includes(clean) && !toAdd.includes(clean)) {
-          toAdd.push(clean);
-        }
+      if (completedParts.some((p) => p.trim())) {
+        setChips((prev) => mergeRecipientChips(prev, completedParts));
       }
-
-      if (toAdd.length > 0) {
-        setChips([...chips, ...toAdd]);
-      }
-      setInput(remainder || "");
+      inputRef.current = remainder;
+      setInput(remainder);
       setActiveRecipientField(null);
       setHighlightedIndex(0);
     } else {
+      inputRef.current = val;
       setInput(val);
       setActiveRecipientField(field);
       setHighlightedIndex(0);
@@ -653,6 +863,7 @@ export function MailComposer({
     field: "to" | "cc" | "bcc",
     inputVal: string,
     setInput: React.Dispatch<React.SetStateAction<string>>,
+    inputRef: React.MutableRefObject<string>,
     chips: string[],
     setChips: React.Dispatch<React.SetStateAction<string[]>>
   ) => {
@@ -666,9 +877,8 @@ export function MailComposer({
       ) {
         e.preventDefault();
         const selected = suggestions[highlightedIndex];
-        if (!chips.includes(selected.address)) {
-          setChips([...chips, selected.address]);
-        }
+        setChips((prev) => mergeRecipientChips(prev, [selected.address]));
+        inputRef.current = "";
         setInput("");
         setActiveRecipientField(null);
         setHighlightedIndex(0);
@@ -678,9 +888,8 @@ export function MailComposer({
       const trimmed = inputVal.trim().replace(/[,;]/g, "");
       if (trimmed) {
         e.preventDefault();
-        if (!chips.includes(trimmed)) {
-          setChips([...chips, trimmed]);
-        }
+        setChips((prev) => mergeRecipientChips(prev, [trimmed]));
+        inputRef.current = "";
         setInput("");
         setActiveRecipientField(null);
         setHighlightedIndex(0);
@@ -688,9 +897,10 @@ export function MailComposer({
     } else if (e.key === "," || e.key === ";") {
       e.preventDefault();
       const trimmed = inputVal.trim().replace(/[,;]/g, "");
-      if (trimmed && !chips.includes(trimmed)) {
-        setChips([...chips, trimmed]);
+      if (trimmed) {
+        setChips((prev) => mergeRecipientChips(prev, [trimmed]));
       }
+      inputRef.current = "";
       setInput("");
       setActiveRecipientField(null);
       setHighlightedIndex(0);
@@ -709,38 +919,26 @@ export function MailComposer({
     } else if (e.key === "Escape") {
       setActiveRecipientField(null);
     } else if (e.key === "Backspace" && inputVal === "" && chips.length > 0) {
-      setChips(chips.slice(0, -1));
+      setChips((prev) => prev.slice(0, -1));
     }
   };
 
   const handleRecipientBlur = (
-    inputVal: string,
+    field: "to" | "cc" | "bcc",
+    inputRef: React.MutableRefObject<string>,
     setInput: React.Dispatch<React.SetStateAction<string>>,
-    chips: string[],
     setChips: React.Dispatch<React.SetStateAction<string[]>>
   ) => {
     setTimeout(() => {
-      const trimmed = inputVal.trim().replace(/[,;]/g, "");
-      if (trimmed && !chips.includes(trimmed)) {
-        setChips([...chips, trimmed]);
+      const latestInput = inputRef.current;
+      const trimmed = latestInput.trim().replace(/[,;]/g, "");
+      if (trimmed) {
+        setChips((prev) => mergeRecipientChips(prev, latestInput.split(/[,;]/)));
+        inputRef.current = "";
         setInput("");
       }
-      setActiveRecipientField(null);
+      setActiveRecipientField((prev) => (prev === field ? null : prev));
     }, 200);
-  };
-
-  const handleAddChip = (
-    type: "to" | "cc" | "bcc",
-    inputVal: string,
-    setInput: (v: string) => void,
-    chips: string[],
-    setChips: (c: string[]) => void
-  ) => {
-    const trimmed = inputVal.trim().replace(/[,;]/g, "");
-    if (trimmed && !chips.includes(trimmed)) {
-      setChips([...chips, trimmed]);
-      setInput("");
-    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -791,93 +989,113 @@ export function MailComposer({
     } catch {}
   };
 
-  const handleSaveDraft = useCallback(
-    async (isAutoSave: boolean = false) => {
-      if (!selectedAccountId || isSending) return;
+  const handleSaveDraft = useCallback(async (isAutoSave: boolean = false) => {
+    const state = latestComposerStateRef.current;
+    if (!state.selectedAccountId || state.isSending) return;
 
-      const finalTo = getCleanRecipients(toChips, toInput);
-      const finalCc = getCleanRecipients(ccChips, ccInput);
-      const finalBcc = getCleanRecipients(bccChips, bccInput);
-      const rawHtml = editorRef.current?.getHTML() || editor?.getHTML() || "";
-      const textContent = editorRef.current?.getText() || editor?.getText() || "";
-      const htmlContent = cleanRedundantListMarkers(rawHtml);
+    await draftCoordinatorRef.current.requestSave({
+      isAutoSave,
+      getSnapshot: () => {
+        const s = latestComposerStateRef.current;
+        if (!s.selectedAccountId || s.isSending) return null;
 
-      const hasContent =
-        finalTo.length > 0 ||
-        finalCc.length > 0 ||
-        finalBcc.length > 0 ||
-        subject.trim().length > 0 ||
-        textContent.trim().length > 0 ||
-        attachments.length > 0;
+        const finalTo = getCleanRecipients(s.toChips, s.toInput);
+        const finalCc = getCleanRecipients(s.ccChips, s.ccInput);
+        const finalBcc = getCleanRecipients(s.bccChips, s.bccInput);
+        const rawHtml = editorRef.current?.getHTML() || editor?.getHTML() || "";
+        const textContent = editorRef.current?.getText() || editor?.getText() || "";
+        const htmlContent = cleanRedundantListMarkers(rawHtml);
 
-      if (!hasContent) {
-        if (!isAutoSave) {
-          setErrorMsg("Cannot save empty draft. Add a recipient, subject, or message content.");
-        }
-        return;
-      }
+        const hasContent =
+          finalTo.length > 0 ||
+          finalCc.length > 0 ||
+          finalBcc.length > 0 ||
+          s.subject.trim().length > 0 ||
+          textContent.trim().length > 0 ||
+          s.attachments.length > 0;
 
-      setDraftStatus("saving");
+        const fingerprint = buildDraftFingerprint({
+          accountId: s.selectedAccountId,
+          to: finalTo,
+          cc: finalCc,
+          bcc: finalBcc,
+          subject: s.subject.trim(),
+          bodyHtml: htmlContent,
+          attachments: s.attachments,
+        });
 
-      try {
+        return { fingerprint, hasContent };
+      },
+      performSave: async (currentDraftId) => {
+        const s = latestComposerStateRef.current;
+        const finalTo = getCleanRecipients(s.toChips, s.toInput);
+        const finalCc = getCleanRecipients(s.ccChips, s.ccInput);
+        const finalBcc = getCleanRecipients(s.bccChips, s.bccInput);
+        const rawHtml = editorRef.current?.getHTML() || editor?.getHTML() || "";
+        const textContent = editorRef.current?.getText() || editor?.getText() || "";
+        const htmlContent = cleanRedundantListMarkers(rawHtml);
+
         const res = await fetch("/api/messages/draft", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            draftId: draftId || undefined,
-            accountId: selectedAccountId,
+            draftId: currentDraftId || undefined,
+            accountId: s.selectedAccountId,
             to: finalTo,
             cc: finalCc.length > 0 ? finalCc : undefined,
             bcc: finalBcc.length > 0 ? finalBcc : undefined,
-            subject: subject.trim(),
+            subject: s.subject.trim(),
             bodyText: textContent,
             bodyHtml: htmlContent,
-            inReplyTo: replyToMessage?.messageId || undefined,
-            references: replyToMessage?.messageId || replyToMessage?.threadId || undefined,
-            threadId: replyToMessage?.threadId || replyToMessage?.messageId || undefined,
-            attachments: attachments.length > 0 ? attachments : undefined,
+            inReplyTo: s.replyToMessage?.messageId || undefined,
+            references: s.replyToMessage?.messageId || s.replyToMessage?.threadId || undefined,
+            threadId: s.replyToMessage?.threadId || s.replyToMessage?.messageId || undefined,
+            attachments: s.attachments,
           }),
         });
 
         const data = await res.json();
-        if (res.ok && data.draftId) {
-          setDraftId(data.draftId);
-          setDraftStatus("saved");
-          setLastDraftSavedAt(new Date());
-        } else {
-          setDraftStatus("error");
+        if (!res.ok || !data.draftId) {
+          throw new Error(data.error || "Failed to save draft");
         }
-      } catch (err) {
-        console.warn("Failed to save draft:", err);
-        setDraftStatus("error");
-      }
-    },
-    [
-      selectedAccountId,
-      isSending,
-      toChips,
-      toInput,
-      ccChips,
-      ccInput,
-      bccChips,
-      bccInput,
-      subject,
-      editor,
-      attachments,
-      draftId,
-      replyToMessage,
-    ]
-  );
+        return { draftId: data.draftId };
+      },
+      onDraftIdAssigned: (assignedId) => {
+        setDraftId(assignedId);
+      },
+      onSkippedEmpty: (auto) => {
+        if (!auto) {
+          setErrorMsg("Cannot save empty draft. Add a recipient, subject, or message content.");
+        }
+      },
+      onStatusChange: (status) => {
+        setDraftStatus(status);
+        if (status === "saved") {
+          setLastDraftSavedAt(new Date());
+        }
+      },
+    });
+  }, [editor]);
 
   // Auto-save timer (Gmail style debounced, triggered by recipients, subject, and editor keystrokes)
   useEffect(() => {
     if (mode === "edit-scheduled" || isSending) return;
 
-    const timer = setTimeout(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
       handleSaveDraft(true);
     }, 2500);
 
-    return () => clearTimeout(timer);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
   }, [
     toChips,
     toInput,
@@ -888,9 +1106,11 @@ export function MailComposer({
     subject,
     attachments,
     editorVersion,
+    selectedAccountId,
     handleSaveDraft,
     mode,
     isSending,
+    sessionKey,
   ]);
 
   const textToEditorHtml = (text: string): string => {
@@ -1022,10 +1242,17 @@ export function MailComposer({
   };
 
   const handleDiscardDraft = async () => {
-    if (draftId) {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    draftCoordinatorRef.current.invalidate();
+    const activeDraftId = draftCoordinatorRef.current.getDraftId() || draftId;
+    if (activeDraftId) {
       try {
-        await fetch(`/api/messages/draft?id=${draftId}`, { method: "DELETE" });
+        await fetch(`/api/messages/draft?id=${activeDraftId}`, { method: "DELETE" });
       } catch {}
+      draftCoordinatorRef.current.setDraftId(null);
       setDraftId(null);
     }
     onClose();
@@ -1047,6 +1274,11 @@ export function MailComposer({
       return;
     }
 
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    draftCoordinatorRef.current.invalidate();
     setIsSending(true);
 
     try {
@@ -1061,14 +1293,16 @@ export function MailComposer({
         textContent = `${textContent}${quotedText}`;
       }
 
+      const activeDraftId = draftCoordinatorRef.current.getDraftId() || draftId;
+
       const res = await fetch("/api/messages/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           accountId: selectedAccountId,
           to: finalTo,
-          cc: ccChips.length > 0 ? ccChips : undefined,
-          bcc: bccChips.length > 0 ? bccChips : undefined,
+          cc: finalCc.length > 0 ? finalCc : undefined,
+          bcc: finalBcc.length > 0 ? finalBcc : undefined,
           subject,
           bodyHtml: htmlContent,
           bodyText: textContent,
@@ -1076,7 +1310,7 @@ export function MailComposer({
           references: replyToMessage?.messageId || replyToMessage?.threadId || undefined,
           threadId: replyToMessage?.threadId || replyToMessage?.messageId || undefined,
           attachments: attachments.length > 0 ? attachments : undefined,
-          draftId: draftId || undefined,
+          draftId: activeDraftId || undefined,
         }),
       });
 
@@ -1085,11 +1319,13 @@ export function MailComposer({
         throw new Error(data.error || "Failed to send email");
       }
 
+      draftCoordinatorRef.current.setDraftId(null);
       setDraftId(null);
       rememberUsedContacts([...finalTo, ...finalCc, ...finalBcc]);
       onSent?.();
       onClose();
     } catch (err: any) {
+      draftCoordinatorRef.current.rearm();
       setErrorMsg(err.message || "Failed to send email");
     } finally {
       setIsSending(false);
@@ -1117,6 +1353,11 @@ export function MailComposer({
       return;
     }
 
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    draftCoordinatorRef.current.invalidate();
     setIsSending(true);
 
     try {
@@ -1131,6 +1372,8 @@ export function MailComposer({
         textContent = `${textContent}${quotedText}`;
       }
 
+      const activeDraftId = draftCoordinatorRef.current.getDraftId() || draftId;
+
       if (mode === "edit-scheduled" && scheduledEmail?.id) {
         const cleanId = scheduledEmail.id.startsWith("sched_")
           ? scheduledEmail.id.slice(6)
@@ -1141,8 +1384,8 @@ export function MailComposer({
           body: JSON.stringify({
             accountId: selectedAccountId,
             to: finalTo,
-            cc: ccChips.length > 0 ? ccChips : undefined,
-            bcc: bccChips.length > 0 ? bccChips : undefined,
+            cc: finalCc.length > 0 ? finalCc : undefined,
+            bcc: finalBcc.length > 0 ? finalBcc : undefined,
             subject,
             bodyHtml: htmlContent,
             bodyText: textContent,
@@ -1163,8 +1406,8 @@ export function MailComposer({
           body: JSON.stringify({
             accountId: selectedAccountId,
             to: finalTo,
-            cc: ccChips.length > 0 ? ccChips : undefined,
-            bcc: bccChips.length > 0 ? bccChips : undefined,
+            cc: finalCc.length > 0 ? finalCc : undefined,
+            bcc: finalBcc.length > 0 ? finalBcc : undefined,
             subject,
             bodyHtml: htmlContent,
             bodyText: textContent,
@@ -1174,7 +1417,7 @@ export function MailComposer({
             attachments: attachments.length > 0 ? attachments : undefined,
             scheduledAt: targetUtcDate.toISOString(),
             timezone: targetTimezone,
-            draftId: draftId || undefined,
+            draftId: activeDraftId || undefined,
           }),
         });
 
@@ -1184,12 +1427,14 @@ export function MailComposer({
         }
       }
 
+      draftCoordinatorRef.current.setDraftId(null);
       setDraftId(null);
       setIsScheduleModalOpen(false);
       rememberUsedContacts([...finalTo, ...finalCc, ...finalBcc]);
       onSent?.();
       onClose();
     } catch (err: any) {
+      draftCoordinatorRef.current.rearm();
       setErrorMsg(err.message || "Failed to schedule email");
     } finally {
       setIsSending(false);
@@ -1347,7 +1592,7 @@ export function MailComposer({
                 {chip}
                 <button
                   type="button"
-                  onClick={() => setToChips(toChips.filter((_, i) => i !== idx))}
+                  onClick={() => setToChips((prev) => prev.filter((_, i) => i !== idx))}
                   className="hover:text-red-500"
                 >
                   <X className="w-3 h-3" />
@@ -1362,12 +1607,12 @@ export function MailComposer({
                 setHighlightedIndex(0);
               }}
               onChange={(e) =>
-                handleRecipientInputChange("to", e.target.value, setToInput, toChips, setToChips)
+                handleRecipientInputChange("to", e.target.value, setToInput, toInputRef, setToChips)
               }
               onKeyDown={(e) =>
-                handleRecipientKeyDown(e, "to", toInput, setToInput, toChips, setToChips)
+                handleRecipientKeyDown(e, "to", toInput, setToInput, toInputRef, toChips, setToChips)
               }
-              onBlur={() => handleRecipientBlur(toInput, setToInput, toChips, setToChips)}
+              onBlur={() => handleRecipientBlur("to", toInputRef, setToInput, setToChips)}
               placeholder={toChips.length === 0 ? "recipients@example.com" : ""}
               className="flex-1 min-w-[140px] border-none bg-transparent focus:outline-none text-slate-800 text-xs py-0.5"
             />
@@ -1388,9 +1633,8 @@ export function MailComposer({
                   key={contact.address}
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    if (!toChips.includes(contact.address)) {
-                      setToChips([...toChips, contact.address]);
-                    }
+                    setToChips((prev) => mergeRecipientChips(prev, [contact.address]));
+                    toInputRef.current = "";
                     setToInput("");
                     setActiveRecipientField(null);
                   }}
@@ -1434,7 +1678,7 @@ export function MailComposer({
                     {chip}
                     <button
                       type="button"
-                      onClick={() => setCcChips(ccChips.filter((_, i) => i !== idx))}
+                      onClick={() => setCcChips((prev) => prev.filter((_, i) => i !== idx))}
                       className="hover:text-red-500"
                     >
                       <X className="w-3 h-3" />
@@ -1449,12 +1693,12 @@ export function MailComposer({
                     setHighlightedIndex(0);
                   }}
                   onChange={(e) =>
-                    handleRecipientInputChange("cc", e.target.value, setCcInput, ccChips, setCcChips)
+                    handleRecipientInputChange("cc", e.target.value, setCcInput, ccInputRef, setCcChips)
                   }
                   onKeyDown={(e) =>
-                    handleRecipientKeyDown(e, "cc", ccInput, setCcInput, ccChips, setCcChips)
+                    handleRecipientKeyDown(e, "cc", ccInput, setCcInput, ccInputRef, ccChips, setCcChips)
                   }
-                  onBlur={() => handleRecipientBlur(ccInput, setCcInput, ccChips, setCcChips)}
+                  onBlur={() => handleRecipientBlur("cc", ccInputRef, setCcInput, setCcChips)}
                   placeholder="Cc recipients..."
                   className="flex-1 min-w-[120px] border-none bg-transparent focus:outline-none text-slate-800 text-xs py-0.5"
                 />
@@ -1468,9 +1712,8 @@ export function MailComposer({
                       key={contact.address}
                       onMouseDown={(e) => {
                         e.preventDefault();
-                        if (!ccChips.includes(contact.address)) {
-                          setCcChips([...ccChips, contact.address]);
-                        }
+                        setCcChips((prev) => mergeRecipientChips(prev, [contact.address]));
+                        ccInputRef.current = "";
                         setCcInput("");
                         setActiveRecipientField(null);
                       }}
@@ -1511,7 +1754,7 @@ export function MailComposer({
                     {chip}
                     <button
                       type="button"
-                      onClick={() => setBccChips(bccChips.filter((_, i) => i !== idx))}
+                      onClick={() => setBccChips((prev) => prev.filter((_, i) => i !== idx))}
                       className="hover:text-red-500"
                     >
                       <X className="w-3 h-3" />
@@ -1526,12 +1769,12 @@ export function MailComposer({
                     setHighlightedIndex(0);
                   }}
                   onChange={(e) =>
-                    handleRecipientInputChange("bcc", e.target.value, setBccInput, bccChips, setBccChips)
+                    handleRecipientInputChange("bcc", e.target.value, setBccInput, bccInputRef, setBccChips)
                   }
                   onKeyDown={(e) =>
-                    handleRecipientKeyDown(e, "bcc", bccInput, setBccInput, bccChips, setBccChips)
+                    handleRecipientKeyDown(e, "bcc", bccInput, setBccInput, bccInputRef, bccChips, setBccChips)
                   }
-                  onBlur={() => handleRecipientBlur(bccInput, setBccInput, bccChips, setBccChips)}
+                  onBlur={() => handleRecipientBlur("bcc", bccInputRef, setBccInput, setBccChips)}
                   placeholder="Bcc recipients..."
                   className="flex-1 min-w-[120px] border-none bg-transparent focus:outline-none text-slate-800 text-xs py-0.5"
                 />
@@ -1545,9 +1788,8 @@ export function MailComposer({
                       key={contact.address}
                       onMouseDown={(e) => {
                         e.preventDefault();
-                        if (!bccChips.includes(contact.address)) {
-                          setBccChips([...bccChips, contact.address]);
-                        }
+                        setBccChips((prev) => mergeRecipientChips(prev, [contact.address]));
+                        bccInputRef.current = "";
                         setBccInput("");
                         setActiveRecipientField(null);
                       }}

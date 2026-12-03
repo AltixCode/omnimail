@@ -3,7 +3,7 @@ import prisma from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import imapWorkerPool from "@/server/imap-worker";
-import caldavWorker from "@/server/caldav-worker";
+import caldavWorker, { hasCalendarSupport } from "@/server/caldav-worker";
 import { parseBackupPayload, planAccountDeduplication } from "@/lib/account-backup";
 
 export const dynamic = "force-dynamic";
@@ -54,6 +54,7 @@ export async function POST(req: NextRequest) {
           smtpSecure: Boolean(acc.smtpSecure),
           smtpUser: acc.smtpUser || acc.emailAddress,
           syncActive: acc.syncActive ?? true,
+          calendarSyncActive: acc.calendarSyncActive ?? true,
           syncIntervalMinutes: Number(acc.syncIntervalMinutes) || 5,
           enableIdle: acc.enableIdle ?? true,
           syncMaxMessages: Number(acc.syncMaxMessages) || 100,
@@ -80,7 +81,7 @@ export async function POST(req: NextRequest) {
           dataToUpdate.caldavPassEnc = encryptSecret(acc.caldavPassword);
         }
 
-        await prisma.mailAccount.update({
+        const updatedAccount = await prisma.mailAccount.update({
           where: { id: item.existingId },
           data: dataToUpdate,
         });
@@ -88,13 +89,15 @@ export async function POST(req: NextRequest) {
         updatedCount++;
 
         // Restart worker in background
+        caldavWorker.stopAccount(item.existingId);
         imapWorkerPool.stopAccount(item.existingId).then(() => {
-          if (dataToUpdate.syncActive) {
+          if (updatedAccount.syncActive) {
             setTimeout(async () => {
               try {
                 await imapWorkerPool.syncAccount(item.existingId);
                 await imapWorkerPool.startIdle(item.existingId);
-                if (dataToUpdate.caldavUrl) {
+                if (updatedAccount.calendarSyncActive && hasCalendarSupport(updatedAccount)) {
+                  await caldavWorker.rescheduleAccount(item.existingId);
                   await caldavWorker.syncAccount(item.existingId);
                 }
               } catch (err) {
@@ -178,6 +181,7 @@ export async function POST(req: NextRequest) {
             caldavUser: finalCaldavUser,
             caldavPassEnc: finalCaldavPassEnc,
             syncActive: acc.syncActive ?? true,
+            calendarSyncActive: acc.calendarSyncActive ?? true,
             syncIntervalMinutes: Number(acc.syncIntervalMinutes) || 5,
             enableIdle: acc.enableIdle ?? true,
             syncMaxMessages: Number(acc.syncMaxMessages) || 100,
@@ -189,17 +193,20 @@ export async function POST(req: NextRequest) {
         createdCount++;
 
         // Trigger background initial sync & IDLE
-        setTimeout(async () => {
-          try {
-            await imapWorkerPool.syncAccount(newAccount.id);
-            await imapWorkerPool.startIdle(newAccount.id);
-            if (newAccount.caldavUrl) {
-              await caldavWorker.syncAccount(newAccount.id);
+        if (newAccount.syncActive) {
+          setTimeout(async () => {
+            try {
+              await imapWorkerPool.syncAccount(newAccount.id);
+              await imapWorkerPool.startIdle(newAccount.id);
+              if (newAccount.calendarSyncActive && hasCalendarSupport(newAccount)) {
+                await caldavWorker.rescheduleAccount(newAccount.id);
+                await caldavWorker.syncAccount(newAccount.id);
+              }
+            } catch (syncErr) {
+              console.error("Worker initial sync failed after account import:", syncErr);
             }
-          } catch (syncErr) {
-            console.error("Worker initial sync failed after account import:", syncErr);
-          }
-        }, 100);
+          }, 100);
+        }
       } catch (err: any) {
         errors.push({
           email: acc.emailAddress,

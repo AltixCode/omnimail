@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
-import caldavWorker, { isGoogleAccount } from "@/server/caldav-worker";
+import caldavWorker, { hasCalendarSupport, isGoogleAccount } from "@/server/caldav-worker";
 import ICAL from "ical.js";
 import eventBus from "@/server/event-bus";
 import { CALENDAR_PALETTE } from "@/lib/calendar-colors";
@@ -32,6 +32,8 @@ export async function GET(req: NextRequest) {
     const userAccounts = await prisma.mailAccount.findMany({
       where: {
         userId: user.id,
+        syncActive: true,
+        calendarSyncActive: true,
         ...(accountId ? { id: accountId } : {}),
       },
       select: {
@@ -47,6 +49,8 @@ export async function GET(req: NextRequest) {
       where: {
         account: {
           userId: user.id,
+          syncActive: true,
+          calendarSyncActive: true,
           ...(accountId ? { id: accountId } : {}),
         },
       },
@@ -127,35 +131,7 @@ export async function GET(req: NextRequest) {
         calendars.push(newCal);
         accountIdsWithCal.add(acc.id);
 
-        const emailLower = acc.emailAddress.toLowerCase();
-        const imapLower = (acc.imapHost || "").toLowerCase();
-        const hasCalendarSupport =
-          Boolean(acc.caldavUrl) ||
-          isGoogleAccount(acc) ||
-          emailLower.endsWith("@purelymail.com") ||
-          emailLower.endsWith("@icloud.com") ||
-          emailLower.endsWith("@me.com") ||
-          emailLower.endsWith("@mac.com") ||
-          emailLower.endsWith("@fastmail.com") ||
-          emailLower.endsWith("@yahoo.com") ||
-          emailLower.endsWith("@zoho.com") ||
-          emailLower.endsWith("@mailbox.org") ||
-          emailLower.endsWith("@posteo.de") ||
-          emailLower.endsWith("@posteo.net") ||
-          emailLower.endsWith("@gmx.net") ||
-          emailLower.endsWith("@gmx.de") ||
-          emailLower.endsWith("@web.de") ||
-          imapLower.includes("purelymail") ||
-          imapLower.includes("mail.me.com") ||
-          imapLower.includes("fastmail") ||
-          imapLower.includes("yahoo") ||
-          imapLower.includes("zoho") ||
-          imapLower.includes("mailbox.org") ||
-          imapLower.includes("posteo") ||
-          imapLower.includes("gmx") ||
-          imapLower.includes("web.de");
-
-        if (hasCalendarSupport) {
+        if (hasCalendarSupport(acc)) {
           caldavWorker.syncAccount(acc.id).catch(() => {});
         }
       }
@@ -170,6 +146,9 @@ export async function GET(req: NextRequest) {
       calendar: {
         account: {
           userId: user.id,
+          syncActive: true,
+          calendarSyncActive: true,
+          ...(accountId ? { id: accountId } : {}),
         },
       },
     };
@@ -394,7 +373,7 @@ export async function POST(req: NextRequest) {
 
       if (!calendar) {
         const account = await prisma.mailAccount.findFirst({
-          where: { userId: user.id },
+          where: { userId: user.id, syncActive: true, calendarSyncActive: true },
         });
 
         if (!account) {

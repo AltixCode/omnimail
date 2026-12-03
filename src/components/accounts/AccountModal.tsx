@@ -57,6 +57,7 @@ interface Account {
   caldavUrl?: string | null;
   caldavUser?: string | null;
   syncActive: boolean;
+  calendarSyncActive?: boolean;
   syncIntervalMinutes?: number;
   enableIdle?: boolean;
   syncMaxMessages?: number;
@@ -100,6 +101,7 @@ export function AccountModal({
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [testingAccountId, setTestingAccountId] = useState<string | null>(null);
+  const [togglingAccountId, setTogglingAccountId] = useState<string | null>(null);
 
   // Timezone Preferences State
   const [timezoneMode, setTimezoneMode] = useState<"automatic" | "manual">("automatic");
@@ -501,6 +503,7 @@ export function AccountModal({
 
   // Sync Parameters Form State
   const [syncActive, setSyncActive] = useState<boolean>(true);
+  const [calendarSyncActive, setCalendarSyncActive] = useState<boolean>(true);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState<number>(5);
   const [enableIdle, setEnableIdle] = useState<boolean>(true);
   const [syncMaxMessages, setSyncMaxMessages] = useState<number>(100);
@@ -511,6 +514,7 @@ export function AccountModal({
   const [syncSavedMessage, setSyncSavedMessage] = useState<Record<string, boolean>>({});
   const [accountSyncConfigs, setAccountSyncConfigs] = useState<Record<string, {
     syncActive: boolean;
+    calendarSyncActive: boolean;
     syncIntervalMinutes: number;
     enableIdle: boolean;
     syncMaxMessages: number;
@@ -523,6 +527,7 @@ export function AccountModal({
     for (const acc of accounts) {
       initialConfigs[acc.id] = {
         syncActive: acc.syncActive ?? true,
+        calendarSyncActive: acc.calendarSyncActive ?? true,
         syncIntervalMinutes: acc.syncIntervalMinutes ?? 5,
         enableIdle: acc.enableIdle ?? true,
         syncMaxMessages: acc.syncMaxMessages ?? 100,
@@ -580,6 +585,7 @@ export function AccountModal({
     setCaldavUser("");
     setCaldavPassword("");
     setSyncActive(true);
+    setCalendarSyncActive(true);
     setSyncIntervalMinutes(5);
     setEnableIdle(true);
     setSyncMaxMessages(100);
@@ -614,6 +620,7 @@ export function AccountModal({
     setCaldavUser(acc.caldavUser || acc.emailAddress || "");
     setCaldavPassword("");
     setSyncActive(acc.syncActive ?? true);
+    setCalendarSyncActive(acc.calendarSyncActive ?? true);
     setSyncIntervalMinutes(acc.syncIntervalMinutes ?? 5);
     setEnableIdle(acc.enableIdle ?? true);
     setSyncMaxMessages(acc.syncMaxMessages ?? 100);
@@ -695,6 +702,27 @@ export function AccountModal({
       console.error("Manual sync failed:", e);
     } finally {
       setSyncingAccountId(null);
+    }
+  };
+
+  const handleQuickToggle = async (
+    accId: string,
+    patch: { syncActive?: boolean; calendarSyncActive?: boolean }
+  ) => {
+    setTogglingAccountId(accId);
+    try {
+      const res = await fetch(`/api/accounts/${accId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        onRefresh();
+      }
+    } catch (err) {
+      console.error("Failed to toggle account setting:", err);
+    } finally {
+      setTogglingAccountId(null);
     }
   };
 
@@ -887,6 +915,7 @@ export function AccountModal({
           caldavUrl: includeCaldav ? (caldavUrl || null) : null,
           caldavUser: includeCaldav ? (caldavUser || emailAddress) : null,
           syncActive,
+          calendarSyncActive,
           syncIntervalMinutes: Number(syncIntervalMinutes),
           enableIdle: Boolean(enableIdle),
           syncMaxMessages: Number(syncMaxMessages),
@@ -930,6 +959,7 @@ export function AccountModal({
             caldavUser: includeCaldav ? (caldavUser || emailAddress) : undefined,
             caldavPassword: includeCaldav ? (caldavPassword || imapPassword) : undefined,
             syncActive,
+            calendarSyncActive,
             syncIntervalMinutes: Number(syncIntervalMinutes),
             enableIdle: Boolean(enableIdle),
             syncMaxMessages: Number(syncMaxMessages),
@@ -1250,10 +1280,18 @@ export function AccountModal({
                       </button>
                     </div>
                   </div>
-                  {accounts.map((acc) => (
+                  {accounts.map((acc) => {
+                    const isAccountActive = acc.syncActive !== false;
+                    const isCalendarActive = acc.calendarSyncActive !== false;
+                    const isToggling = togglingAccountId === acc.id;
+                    return (
                   <div
                     key={acc.id}
-                    className="p-4 border border-slate-200 rounded-xl bg-white flex flex-col gap-2.5 hover:border-slate-300 transition-colors shadow-xs"
+                    className={`p-4 border rounded-xl flex flex-col gap-2.5 transition-colors shadow-xs ${
+                      isAccountActive
+                        ? "border-slate-200 bg-white hover:border-slate-300"
+                        : "border-slate-200/80 bg-slate-50/80 opacity-75"
+                    }`}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
                       <div className="space-y-1 min-w-0 flex-1">
@@ -1261,6 +1299,11 @@ export function AccountModal({
                           <span className="text-sm font-bold text-slate-900 truncate max-w-full" title={acc.label}>
                             {acc.label}
                           </span>
+                          {!isAccountActive && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-200 text-slate-600 shrink-0">
+                              Disabled
+                            </span>
+                          )}
                           {acc.label.trim().toLowerCase() !== acc.emailAddress.trim().toLowerCase() && (
                             <span className="text-xs text-slate-500 font-mono truncate max-w-full" title={acc.emailAddress}>
                               &lt;{acc.emailAddress}&gt;
@@ -1271,13 +1314,13 @@ export function AccountModal({
                           <span className="truncate">IMAP: {acc.imapHost}:{acc.imapPort}</span>
                           <span className="truncate">SMTP: {acc.smtpHost}:{acc.smtpPort}</span>
                           {acc.caldavUrl && (
-                            <span className="flex items-center gap-1 text-emerald-600 font-medium shrink-0">
-                              <Calendar className="w-3 h-3 shrink-0" /> CalDAV
+                            <span className={`flex items-center gap-1 font-medium shrink-0 ${isAccountActive && isCalendarActive ? "text-emerald-600" : "text-slate-400"}`}>
+                              <Calendar className="w-3 h-3 shrink-0" /> CalDAV{!isCalendarActive ? " (Off)" : ""}
                             </span>
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 pt-0.5 min-w-0">
-                          <span>Status: <strong className={acc.syncStatus === "error" ? "text-red-600 font-semibold" : "text-slate-600 font-medium"}>{acc.syncStatus || "idle"}</strong></span>
+                          <span>Status: <strong className={acc.syncStatus === "error" ? "text-red-600 font-semibold" : "text-slate-600 font-medium"}>{!isAccountActive ? "disabled" : (acc.syncStatus || "idle")}</strong></span>
                           {acc.lastSyncAt && (
                             <span>· Last sync: {new Date(acc.lastSyncAt).toLocaleTimeString()}</span>
                           )}
@@ -1300,9 +1343,9 @@ export function AccountModal({
                         </button>
                         <button
                           onClick={() => handleManualSync(acc.id)}
-                          disabled={syncingAccountId === acc.id}
-                          className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors disabled:opacity-50 shrink-0"
-                          title="Sync Account Now"
+                          disabled={!isAccountActive || syncingAccountId === acc.id}
+                          className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors disabled:opacity-40 disabled:pointer-events-none shrink-0"
+                          title={isAccountActive ? "Sync Account Now" : "Enable account to sync"}
                         >
                           <RefreshCw className={`w-4 h-4 shrink-0 ${syncingAccountId === acc.id ? "animate-spin text-blue-600" : ""}`} />
                         </button>
@@ -1321,6 +1364,56 @@ export function AccountModal({
                           <Trash2 className="w-4 h-4 shrink-0" />
                         </button>
                       </div>
+                    </div>
+
+                    {/* Quick Sync Toggles */}
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2 border-t border-slate-100 text-xs">
+                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isAccountActive}
+                          aria-label={`Toggle account ${acc.label}`}
+                          disabled={isToggling}
+                          onClick={() => handleQuickToggle(acc.id, { syncActive: !isAccountActive })}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 disabled:opacity-50 ${
+                            isAccountActive ? "bg-blue-600" : "bg-slate-300"
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                              isAccountActive ? "translate-x-4.5" : "translate-x-0.5"
+                            }`}
+                          />
+                        </button>
+                        <span className="font-medium text-slate-700">Account Enabled</span>
+                        <span className="text-[11px] text-slate-400">(Emails &amp; Calendar)</span>
+                      </label>
+
+                      <label
+                        className={`inline-flex items-center gap-2 select-none ${
+                          isAccountActive ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isCalendarActive}
+                          aria-label={`Toggle calendar sync for ${acc.label}`}
+                          disabled={isToggling || !isAccountActive}
+                          onClick={() => handleQuickToggle(acc.id, { calendarSyncActive: !isCalendarActive })}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-offset-1 disabled:opacity-50 ${
+                            isAccountActive && isCalendarActive ? "bg-emerald-600" : "bg-slate-300"
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                              isCalendarActive ? "translate-x-4.5" : "translate-x-0.5"
+                            }`}
+                          />
+                        </button>
+                        <span className="font-medium text-slate-700">Calendar Sync</span>
+                      </label>
                     </div>
 
                     {/* Inline Test Result */}
@@ -1392,7 +1485,8 @@ export function AccountModal({
                       </div>
                     )}
                   </div>
-                ))}
+                );
+                  })}
               </>
             )}
             </div>
@@ -1889,7 +1983,7 @@ export function AccountModal({
                   )}
                 </div>
 
-                <div className="pt-1 flex items-center justify-between">
+                <div className="pt-1 flex flex-wrap items-center gap-x-6 gap-y-2">
                   <div className="flex items-center gap-2">
                     <input
                       type="checkbox"
@@ -1900,6 +1994,30 @@ export function AccountModal({
                     />
                     <label htmlFor="enableIdleCheckbox" className="text-xs text-slate-700 font-medium cursor-pointer">
                       Enable Real-Time IMAP IDLE Push (Immediate INBOX notifications)
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      id="syncActiveCheckbox"
+                      checked={syncActive}
+                      onChange={(e) => setSyncActive(e.target.checked)}
+                      className="rounded text-blue-600 focus:ring-blue-500"
+                    />
+                    <label htmlFor="syncActiveCheckbox" className="text-xs text-slate-700 font-medium cursor-pointer">
+                      Account Enabled (Emails &amp; Calendar)
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      id="calendarSyncActiveCheckbox"
+                      checked={calendarSyncActive}
+                      onChange={(e) => setCalendarSyncActive(e.target.checked)}
+                      className="rounded text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <label htmlFor="calendarSyncActiveCheckbox" className="text-xs text-slate-700 font-medium cursor-pointer">
+                      Sync Calendar Events
                     </label>
                   </div>
                 </div>
@@ -2034,6 +2152,7 @@ export function AccountModal({
                   accounts.map((acc) => {
                     const cfg = accountSyncConfigs[acc.id] || {
                       syncActive: acc.syncActive ?? true,
+                      calendarSyncActive: acc.calendarSyncActive ?? true,
                       syncIntervalMinutes: acc.syncIntervalMinutes ?? 5,
                       enableIdle: acc.enableIdle ?? true,
                       syncMaxMessages: acc.syncMaxMessages ?? 100,
@@ -2103,7 +2222,16 @@ export function AccountModal({
                                 onChange={(e) => updateCfg("syncActive", e.target.checked)}
                                 className="rounded text-blue-600 focus:ring-blue-500"
                               />
-                              <span>Sync Active</span>
+                              <span>Account Enabled</span>
+                            </label>
+                            <label className="flex items-center gap-1.5 text-xs text-slate-700 font-medium cursor-pointer ml-2 shrink-0">
+                              <input
+                                type="checkbox"
+                                checked={cfg.calendarSyncActive}
+                                onChange={(e) => updateCfg("calendarSyncActive", e.target.checked)}
+                                className="rounded text-emerald-600 focus:ring-emerald-500"
+                              />
+                              <span>Calendar Sync</span>
                             </label>
                           </div>
                         </div>

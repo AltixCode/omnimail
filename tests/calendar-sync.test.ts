@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { icalTimeToUTC, wallTimeToUTC } from "../src/lib/timezone";
+import {
+  isValidCalDavMultistatus,
+  partitionCalendarEventChanges,
+  shouldPruneCalendarEvents,
+} from "../src/lib/calendar-sync";
 import ICAL from "ical.js";
 
 test("converts rescheduled 11:00 Cyprus time meeting to accurate UTC timestamp", () => {
@@ -75,4 +80,110 @@ test("indexes recurrence-id original date so master recurring iterator suppresse
       "cm6mc0ggtrtq0qrhjvele5lvm2_R20260930T110000@google.com_2026-10-21"
     )
   );
+});
+
+test("shouldPruneCalendarEvents prunes empty remote calendars when parseErrors is zero and aborts on parse errors", () => {
+  assert.equal(shouldPruneCalendarEvents({ parseErrors: 0, activeUidCount: 0 }), true);
+  assert.equal(shouldPruneCalendarEvents({ parseErrors: 0, activeUidCount: 5 }), true);
+  assert.equal(shouldPruneCalendarEvents({ parseErrors: 1, activeUidCount: 0 }), false);
+  assert.equal(shouldPruneCalendarEvents({ parseErrors: 2, activeUidCount: 3 }), false);
+});
+
+test("isValidCalDavMultistatus accepts XML multistatus responses and rejects HTML or empty strings", () => {
+  assert.equal(
+    isValidCalDavMultistatus('<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"></D:multistatus>'),
+    true
+  );
+  assert.equal(
+    isValidCalDavMultistatus('<multistatus xmlns="DAV:"/>'),
+    true
+  );
+  assert.equal(isValidCalDavMultistatus("<html><body>Sign in</body></html>"), false);
+  assert.equal(isValidCalDavMultistatus(""), false);
+});
+
+test("partitionCalendarEventChanges skips unchanged events, updates modified ones, and creates new ones", () => {
+  const baseStart = new Date("2026-12-03T10:00:00.000Z");
+  const baseEnd = new Date("2026-12-03T11:00:00.000Z");
+
+  const existing = [
+    {
+      id: "ev_unchanged",
+      uid: "uid-1",
+      summary: "Standup",
+      description: null,
+      location: "Room A",
+      startDate: baseStart,
+      endDate: baseEnd,
+      isAllDay: false,
+      timezone: "UTC",
+      rrule: null,
+      etag: '"etag-1"',
+      rawIcs: "BEGIN:VEVENT...",
+    },
+    {
+      id: "ev_modified",
+      uid: "uid-2",
+      summary: "Old Title",
+      description: "Old desc",
+      location: null,
+      startDate: baseStart,
+      endDate: baseEnd,
+      isAllDay: false,
+      timezone: "UTC",
+      rrule: null,
+      etag: null,
+      rawIcs: "BEGIN:VEVENT...old",
+    },
+  ];
+
+  const incoming = [
+    {
+      uid: "uid-1",
+      summary: "Standup",
+      description: null,
+      location: "Room A",
+      startDate: baseStart,
+      endDate: baseEnd,
+      isAllDay: false,
+      timezone: "UTC",
+      rrule: null,
+      etag: '"etag-1"',
+      rawIcs: "BEGIN:VEVENT...",
+    },
+    {
+      uid: "uid-2",
+      summary: "New Title",
+      description: "Old desc",
+      location: null,
+      startDate: baseStart,
+      endDate: baseEnd,
+      isAllDay: false,
+      timezone: "UTC",
+      rrule: null,
+      etag: null,
+      rawIcs: "BEGIN:VEVENT...new",
+    },
+    {
+      uid: "uid-3",
+      summary: "Brand New",
+      description: null,
+      location: null,
+      startDate: baseStart,
+      endDate: baseEnd,
+      isAllDay: false,
+      timezone: "UTC",
+      rrule: null,
+      etag: null,
+      rawIcs: "BEGIN:VEVENT...3",
+    },
+  ];
+
+  const diff = partitionCalendarEventChanges(incoming, existing);
+  assert.equal(diff.unchangedCount, 1);
+  assert.equal(diff.toUpdate.length, 1);
+  assert.equal(diff.toUpdate[0].id, "ev_modified");
+  assert.equal(diff.toUpdate[0].data.summary, "New Title");
+  assert.equal(diff.toCreate.length, 1);
+  assert.equal(diff.toCreate[0].uid, "uid-3");
 });

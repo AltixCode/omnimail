@@ -4,7 +4,8 @@ import { encryptSecret } from "@/lib/crypto";
 import imapWorkerPool from "@/server/imap-worker";
 import { getOrCreateDefaultUser } from "@/lib/user";
 
-import caldavWorker from "@/server/caldav-worker";
+import caldavWorker, { hasCalendarSupport } from "@/server/caldav-worker";
+import eventBus from "@/server/event-bus";
 
 export const dynamic = "force-dynamic";
 
@@ -24,8 +25,9 @@ export async function DELETE(
       return NextResponse.json({ error: "Account not found" }, { status: 404 });
     }
 
-    // Stop IDLE worker
+    // Stop IDLE and CalDAV workers
     await imapWorkerPool.stopAccount(id);
+    caldavWorker.stopAccount(id);
 
     await prisma.mailAccount.delete({
       where: { id },
@@ -103,6 +105,8 @@ export async function PATCH(
     // Sync & Engine Parameters
     if (body.syncActive !== undefined)
       dataToUpdate.syncActive = Boolean(body.syncActive);
+    if (body.calendarSyncActive !== undefined)
+      dataToUpdate.calendarSyncActive = Boolean(body.calendarSyncActive);
     if (body.syncIntervalMinutes !== undefined)
       dataToUpdate.syncIntervalMinutes = Number(body.syncIntervalMinutes);
     if (body.enableIdle !== undefined)
@@ -125,15 +129,17 @@ export async function PATCH(
       data: dataToUpdate,
     });
 
-    // Restart worker if account is active
+    // Restart workers if account is active
     await imapWorkerPool.stopAccount(id);
+    caldavWorker.stopAccount(id);
 
     if (updated.syncActive) {
       setTimeout(async () => {
         try {
           await imapWorkerPool.syncAccount(id);
           await imapWorkerPool.startIdle(id);
-          if (updated.caldavUrl) {
+          if (updated.calendarSyncActive && hasCalendarSupport(updated)) {
+            await caldavWorker.rescheduleAccount(id);
             await caldavWorker.syncAccount(id);
           }
         } catch (syncErr) {
@@ -142,7 +148,13 @@ export async function PATCH(
       }, 100);
     }
 
-    return NextResponse.json({ success: true, account: updated });
+    if (body.syncActive !== undefined || body.calendarSyncActive !== undefined) {
+      eventBus.broadcast("calendar-updated", { accountId: id });
+      eventBus.broadcast("folder-updated", { accountId: id });
+    }
+
+    const { imapPassEnc: _imapPass, smtpPassEnc: _smtpPass, caldavPassEnc: _calPass, ...safeAccount } = updated;
+    return NextResponse.json({ success: true, account: safeAccount });
   } catch (error: any) {
     console.error("Failed to update account:", error);
     return NextResponse.json({ error: error.message }, { status: 500 });

@@ -47,6 +47,7 @@ model MailAccount {
   caldavUser     String?
   caldavPassEnc  String?
   syncActive                Boolean        @default(true)
+  calendarSyncActive        Boolean        @default(true)
   syncIntervalMinutes       Int            @default(5)
   enableIdle                Boolean        @default(true)
   syncMaxMessages           Int            @default(100)

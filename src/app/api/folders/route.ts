@@ -8,7 +8,7 @@ export async function GET(req: NextRequest) {
   try {
     const user = await getOrCreateDefaultUser(req);
     const accounts = await prisma.mailAccount.findMany({
-      where: { userId: user.id },
+      where: { userId: user.id, syncActive: true },
       include: {
         folders: {
           orderBy: { name: "asc" },
@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
 
     const starredCount = await prisma.message.count({
       where: {
-        account: { userId: user.id },
+        account: { userId: user.id, syncActive: true },
         isStarred: true,
       },
     });

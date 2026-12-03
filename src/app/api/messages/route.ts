@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
     const skip = (page - 1) * limit;
 
     const where: Prisma.MessageWhereInput = {
-      account: { userId: user.id },
+      account: { userId: user.id, syncActive: true },
     };
     const andConditions: Prisma.MessageWhereInput[] = [];
 

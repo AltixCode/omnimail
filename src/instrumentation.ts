@@ -25,6 +25,15 @@ export async function register() {
     } catch (err) {
       console.warn("Failed to auto-start scheduled email worker:", err);
     }
+
+    try {
+      const { caldavWorker } = await import("@/server/caldav-worker");
+      caldavWorker.startPeriodicSync().catch((err) => {
+        console.warn("Failed to auto-start CalDAV periodic sync:", err);
+      });
+    } catch (err) {
+      console.warn("Failed to import CalDAV worker:", err);
+    }
   }
 }
 

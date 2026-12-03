@@ -31,6 +31,7 @@ test("serializeAccountsForExport decrypts passwords and exports full config", ()
       caldavUser: "work@company.com",
       caldavPassEnc: encCalPass,
       syncActive: true,
+      calendarSyncActive: false,
       syncIntervalMinutes: 5,
       enableIdle: true,
       syncMaxMessages: 150,
@@ -57,6 +58,8 @@ test("serializeAccountsForExport decrypts passwords and exports full config", ()
   assert.equal(acc.imapPort, 993);
   assert.equal(acc.smtpPort, 465);
   assert.equal(acc.syncMaxMessages, 150);
+  assert.equal(acc.syncActive, true);
+  assert.equal(acc.calendarSyncActive, false);
 
   assert.equal(exportResult.settings?.timezone, "Europe/Berlin");
   assert.deepEqual(exportResult.settings?.trustedSenders, ["partner@trusted.com"]);
@@ -71,6 +74,8 @@ test("parseBackupPayload handles object with accounts, arrays, and field variati
         password: "commonPassword",
         imapHost: "imap.example.com",
         smtpHost: "smtp.example.com",
+        syncActive: false,
+        calendarSyncActive: false,
       },
     ],
     settings: {
@@ -84,6 +89,8 @@ test("parseBackupPayload handles object with accounts, arrays, and field variati
   assert.equal(parsed1.accounts[0].emailAddress, "alice@example.com");
   assert.equal(parsed1.accounts[0].imapPassword, "commonPassword");
   assert.equal(parsed1.accounts[0].smtpPassword, "commonPassword");
+  assert.equal(parsed1.accounts[0].syncActive, false);
+  assert.equal(parsed1.accounts[0].calendarSyncActive, false);
   assert.equal(parsed1.settings?.timezone, "Asia/Nicosia");
 
   // Raw array payload

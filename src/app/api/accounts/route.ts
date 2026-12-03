@@ -3,7 +3,7 @@ import prisma from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import imapWorkerPool from "@/server/imap-worker";
-import caldavWorker from "@/server/caldav-worker";
+import caldavWorker, { hasCalendarSupport } from "@/server/caldav-worker";
 
 export const dynamic = "force-dynamic";
 
@@ -59,6 +59,7 @@ export async function POST(req: NextRequest) {
       caldavUser,
       caldavPassword,
       syncActive = true,
+      calendarSyncActive = true,
       syncIntervalMinutes = 5,
       enableIdle = true,
       syncMaxMessages = 100,
@@ -128,6 +129,7 @@ export async function POST(req: NextRequest) {
         caldavUser: finalCaldavUser,
         caldavPassEnc: finalCaldavPassEnc,
         syncActive: Boolean(syncActive),
+        calendarSyncActive: Boolean(calendarSyncActive),
         syncIntervalMinutes: Number(syncIntervalMinutes) || 5,
         enableIdle: Boolean(enableIdle),
         syncMaxMessages: Number(syncMaxMessages) || 100,
@@ -137,17 +139,20 @@ export async function POST(req: NextRequest) {
     });
 
     // Kick off background initial sync & IDLE loop
-    setTimeout(async () => {
-      try {
-        await imapWorkerPool.syncAccount(account.id);
-        await imapWorkerPool.startIdle(account.id);
-        if (account.caldavUrl) {
-          await caldavWorker.syncAccount(account.id);
+    if (account.syncActive) {
+      setTimeout(async () => {
+        try {
+          await imapWorkerPool.syncAccount(account.id);
+          await imapWorkerPool.startIdle(account.id);
+          if (account.calendarSyncActive && hasCalendarSupport(account)) {
+            await caldavWorker.rescheduleAccount(account.id);
+            await caldavWorker.syncAccount(account.id);
+          }
+        } catch (syncErr) {
+          console.error("Initial account sync failed:", syncErr);
         }
-      } catch (syncErr) {
-        console.error("Initial account sync failed:", syncErr);
-      }
-    }, 100);
+      }, 100);
+    }
 
     return NextResponse.json({
       success: true,

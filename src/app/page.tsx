@@ -113,6 +113,7 @@ interface Account {
   smtpSecure: boolean;
   caldavUrl?: string | null;
   syncActive: boolean;
+  calendarSyncActive?: boolean;
   syncStatus?: string | null;
   lastSyncAt?: string | null;
   folders?: FolderItem[];
@@ -462,6 +463,10 @@ export default function OmniMailApp() {
 
   // Data
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const activeAccounts = useMemo(
+    () => accounts.filter((a) => a.syncActive !== false),
+    [accounts],
+  );
   const [isLoadingAccounts, setIsLoadingAccounts] = useState<boolean>(true);
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [unifiedCounts, setUnifiedCounts] = useState<{
@@ -1219,6 +1224,16 @@ export default function OmniMailApp() {
   useEffect(() => {
     loadAccountsAndFolders();
   }, [loadAccountsAndFolders]);
+
+  useEffect(() => {
+    if (!selectedAccountId) return;
+    const selected = accounts.find((a) => a.id === selectedAccountId);
+    if (selected && selected.syncActive === false) {
+      setSelectedAccountId(null);
+      setSelectedFolderId(null);
+      setCurrentView("inbox");
+    }
+  }, [accounts, selectedAccountId]);
 
   // Load Messages (Initial page or refreshed view)
   const loadMessages = useCallback(
@@ -2782,7 +2797,7 @@ export default function OmniMailApp() {
                 </div>
               )}
 
-              {accounts.map((acc) => {
+              {activeAccounts.map((acc) => {
                 const accFolders = folders.filter(
                   (f) => f.accountId === acc.id,
                 );
@@ -2982,8 +2997,8 @@ export default function OmniMailApp() {
                   {currentUser?.name || currentUser?.email}
                 </div>
                 <div className="text-[10px] text-slate-500 truncate leading-tight">
-                  {accounts.length}{" "}
-                  {accounts.length === 1 ? "account" : "accounts"}
+                  {activeAccounts.length}{" "}
+                  {activeAccounts.length === 1 ? "account" : "accounts"}
                 </div>
               </div>
             </div>
@@ -5324,17 +5339,17 @@ export default function OmniMailApp() {
           }}
         >
           <MailComposer
-            accounts={accounts}
+            accounts={activeAccounts}
             defaultAccountId={
               composerMode === "edit-scheduled"
                 ? composerScheduledEmail?.accountId
                 : composerMode === "draft"
-                  ? composerDraftMessage?.accountId || selectedAccountId || accounts[0]?.id
+                  ? composerDraftMessage?.accountId || selectedAccountId || activeAccounts[0]?.id
                   : composerMode !== "new"
                   ? (composerTargetMessage || quickReplyTargetMsg)?.accountId ||
                     selectedAccountId ||
-                    accounts[0]?.id
-                  : selectedAccountId || accounts[0]?.id
+                    activeAccounts[0]?.id
+                  : selectedAccountId || activeAccounts[0]?.id
             }
             replyToMessage={
               composerMode === "edit-scheduled" || composerMode === "draft"

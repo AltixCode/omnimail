@@ -5,6 +5,12 @@ import { decryptSecret } from "@/lib/crypto";
 import eventBus from "./event-bus";
 import { CALENDAR_PALETTE } from "@/lib/calendar-colors";
 import { icalTimeToUTC } from "@/lib/timezone";
+import {
+  IncomingCalendarEvent,
+  isValidCalDavMultistatus,
+  partitionCalendarEventChanges,
+  shouldPruneCalendarEvents,
+} from "@/lib/calendar-sync";
 
 export function isGoogleAccount(account: {
   emailAddress?: string | null;
@@ -28,18 +34,269 @@ export function isGoogleAccount(account: {
   );
 }
 
+export function hasCalendarSupport(account: {
+  emailAddress?: string | null;
+  imapHost?: string | null;
+  smtpHost?: string | null;
+  caldavUrl?: string | null;
+}): boolean {
+  if (account.caldavUrl || isGoogleAccount(account)) {
+    return true;
+  }
+
+  const emailLower = (account.emailAddress || "").toLowerCase();
+  const imapLower = (account.imapHost || "").toLowerCase();
+
+  return (
+    emailLower.endsWith("@purelymail.com") ||
+    emailLower.endsWith("@icloud.com") ||
+    emailLower.endsWith("@me.com") ||
+    emailLower.endsWith("@mac.com") ||
+    emailLower.endsWith("@fastmail.com") ||
+    emailLower.endsWith("@fastmail.fm") ||
+    emailLower.endsWith("@yahoo.com") ||
+    emailLower.endsWith("@ymail.com") ||
+    emailLower.endsWith("@rocketmail.com") ||
+    emailLower.endsWith("@aol.com") ||
+    emailLower.endsWith("@zoho.com") ||
+    emailLower.endsWith("@zoho.eu") ||
+    emailLower.endsWith("@mailbox.org") ||
+    emailLower.endsWith("@posteo.de") ||
+    emailLower.endsWith("@posteo.net") ||
+    emailLower.endsWith("@gmx.net") ||
+    emailLower.endsWith("@gmx.de") ||
+    emailLower.endsWith("@gmx.com") ||
+    emailLower.endsWith("@web.de") ||
+    imapLower.includes("purelymail") ||
+    imapLower.includes("mail.me.com") ||
+    imapLower.includes("fastmail") ||
+    imapLower.includes("yahoo") ||
+    imapLower.includes("aol") ||
+    imapLower.includes("zoho") ||
+    imapLower.includes("mailbox.org") ||
+    imapLower.includes("posteo") ||
+    imapLower.includes("gmx") ||
+    imapLower.includes("web.de")
+  );
+}
+
+type SyncResult = { success: boolean; eventCount: number; error?: string };
+
 export class CaldavWorker {
+  private syncingAccounts = new Map<string, Promise<SyncResult>>();
+  private timers = new Map<string, ReturnType<typeof setInterval>>();
+  private started = false;
+
   /**
-   * Syncs calendars and events for an account with CalDAV configured
+   * Starts periodic CalDAV background sync for all active accounts with calendar sync enabled.
+   * Safe to call multiple times; subsequent calls are no-ops.
    */
-  async syncAccount(accountId: string): Promise<{ success: boolean; eventCount: number; error?: string }> {
+  async startPeriodicSync(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+
+    try {
+      const accounts = await prisma.mailAccount.findMany({
+        where: {
+          syncActive: true,
+          calendarSyncActive: true,
+        },
+        select: {
+          id: true,
+          emailAddress: true,
+          imapHost: true,
+          smtpHost: true,
+          caldavUrl: true,
+          syncActive: true,
+          calendarSyncActive: true,
+          caldavSyncIntervalMinutes: true,
+        },
+      });
+
+      const eligibleIds: string[] = [];
+      for (const acc of accounts) {
+        if (!hasCalendarSupport(acc)) continue;
+        this.scheduleAccount(acc);
+        eligibleIds.push(acc.id);
+      }
+
+      if (eligibleIds.length > 0) {
+        const startupTimer = setTimeout(() => {
+          Promise.allSettled(eligibleIds.map((id) => this.syncAccount(id))).catch(() => {});
+        }, 5000);
+        startupTimer.unref?.();
+      }
+    } catch (err) {
+      this.started = false;
+      console.error("Failed to start CalDAV periodic sync:", err);
+    }
+  }
+
+  private scheduleAccount(account: {
+    id: string;
+    syncActive: boolean;
+    calendarSyncActive: boolean;
+    caldavSyncIntervalMinutes: number;
+    emailAddress?: string | null;
+    imapHost?: string | null;
+    smtpHost?: string | null;
+    caldavUrl?: string | null;
+  }): void {
+    this.stopAccount(account.id);
+
+    const intervalMin = account.caldavSyncIntervalMinutes ?? 15;
+    if (
+      !account.syncActive ||
+      !account.calendarSyncActive ||
+      intervalMin <= 0 ||
+      !hasCalendarSupport(account)
+    ) {
+      return;
+    }
+
+    const intervalMs = Math.max(1, intervalMin) * 60 * 1000;
+    const timer = setInterval(() => {
+      this.syncAccount(account.id).catch((err) => {
+        console.error(`Periodic CalDAV sync error for ${account.id}:`, err);
+      });
+    }, intervalMs);
+    timer.unref?.();
+    this.timers.set(account.id, timer);
+  }
+
+  async rescheduleAccount(accountId: string): Promise<void> {
+    this.stopAccount(accountId);
+    const account = await prisma.mailAccount.findUnique({
+      where: { id: accountId },
+      select: {
+        id: true,
+        emailAddress: true,
+        imapHost: true,
+        smtpHost: true,
+        caldavUrl: true,
+        syncActive: true,
+        calendarSyncActive: true,
+        caldavSyncIntervalMinutes: true,
+      },
+    });
+    if (account) {
+      this.scheduleAccount(account);
+    }
+  }
+
+  stopAccount(accountId: string): void {
+    const existing = this.timers.get(accountId);
+    if (existing) {
+      clearInterval(existing);
+      this.timers.delete(accountId);
+    }
+  }
+
+  private async persistCalendarEvents(
+    calendarId: string,
+    incomingEvents: IncomingCalendarEvent[],
+    cancelledUids: string[]
+  ): Promise<void> {
+    if (cancelledUids.length > 0) {
+      await prisma.calendarEvent.deleteMany({
+        where: {
+          calendarId,
+          uid: { in: cancelledUids },
+        },
+      });
+    }
+
+    const existingEvents = await prisma.calendarEvent.findMany({
+      where: { calendarId },
+      select: {
+        id: true,
+        uid: true,
+        summary: true,
+        description: true,
+        location: true,
+        startDate: true,
+        endDate: true,
+        isAllDay: true,
+        timezone: true,
+        rrule: true,
+        etag: true,
+        rawIcs: true,
+      },
+    });
+
+    const { toCreate, toUpdate } = partitionCalendarEventChanges(incomingEvents, existingEvents);
+
+    const CREATE_CHUNK_SIZE = 200;
+    for (let i = 0; i < toCreate.length; i += CREATE_CHUNK_SIZE) {
+      const chunk = toCreate.slice(i, i + CREATE_CHUNK_SIZE);
+      await prisma.calendarEvent.createMany({
+        data: chunk.map((ev) => ({
+          calendarId,
+          uid: ev.uid,
+          summary: ev.summary,
+          description: ev.description,
+          location: ev.location,
+          startDate: ev.startDate,
+          endDate: ev.endDate,
+          isAllDay: ev.isAllDay,
+          timezone: ev.timezone,
+          rrule: ev.rrule,
+          etag: ev.etag,
+          rawIcs: ev.rawIcs,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    const UPDATE_CHUNK_SIZE = 50;
+    for (let i = 0; i < toUpdate.length; i += UPDATE_CHUNK_SIZE) {
+      const chunk = toUpdate.slice(i, i + UPDATE_CHUNK_SIZE);
+      await prisma.$transaction(
+        chunk.map((item) =>
+          prisma.calendarEvent.update({
+            where: { id: item.id },
+            data: {
+              summary: item.data.summary,
+              description: item.data.description,
+              location: item.data.location,
+              startDate: item.data.startDate,
+              endDate: item.data.endDate,
+              isAllDay: item.data.isAllDay,
+              timezone: item.data.timezone,
+              rrule: item.data.rrule,
+              etag: item.data.etag,
+              rawIcs: item.data.rawIcs,
+            },
+          })
+        )
+      );
+    }
+  }
+
+  /**
+   * Syncs calendars and events for an account with CalDAV configured (deduplicated per account)
+   */
+  async syncAccount(accountId: string): Promise<SyncResult> {
+    const existing = this.syncingAccounts.get(accountId);
+    if (existing) {
+      return existing;
+    }
+
+    const task = this.runSyncAccount(accountId).finally(() => {
+      this.syncingAccounts.delete(accountId);
+    });
+    this.syncingAccounts.set(accountId, task);
+    return task;
+  }
+
+  private async runSyncAccount(accountId: string): Promise<SyncResult> {
     try {
       const account = await prisma.mailAccount.findUnique({
         where: { id: accountId },
       });
 
-      if (!account) {
-        return { success: false, eventCount: 0, error: "Account not found" };
+      if (!account || !account.syncActive || !account.calendarSyncActive) {
+        return { success: false, eventCount: 0, error: "Account or calendar sync disabled" };
       }
 
       if (isGoogleAccount(account)) {
@@ -241,6 +498,9 @@ export class CaldavWorker {
         });
 
         const activeUids = new Set<string>();
+        const incomingEvents: IncomingCalendarEvent[] = [];
+        const cancelledUids: string[] = [];
+        let parseErrors = 0;
 
         for (const calObj of calendarObjects) {
           if (!calObj.data) continue;
@@ -258,12 +518,7 @@ export class CaldavWorker {
               const uid = recurrenceId ? `${baseUid}#${recurrenceId}` : baseUid;
 
               if (status === "CANCELLED") {
-                await prisma.calendarEvent.deleteMany({
-                  where: {
-                    calendarId: dbCalendar.id,
-                    uid,
-                  },
-                });
+                cancelledUids.push(uid);
                 continue;
               }
 
@@ -278,60 +533,48 @@ export class CaldavWorker {
               const isAllDay = Boolean(event.startDate && event.startDate.isDate);
               const rrule = vevent.getFirstPropertyValue("rrule")?.toString() || null;
 
-              await prisma.calendarEvent.upsert({
-                where: {
-                  calendarId_uid: {
-                    calendarId: dbCalendar.id,
-                    uid,
-                  },
-                },
-                update: {
-                  summary,
-                  description,
-                  location,
-                  startDate,
-                  endDate,
-                  isAllDay,
-                  timezone: originalTz,
-                  rrule,
-                  etag: calObj.etag || null,
-                  rawIcs: calObj.data,
-                },
-                create: {
-                  calendarId: dbCalendar.id,
-                  uid,
-                  summary,
-                  description,
-                  location,
-                  startDate,
-                  endDate,
-                  isAllDay,
-                  timezone: originalTz,
-                  rrule,
-                  etag: calObj.etag || null,
-                  rawIcs: calObj.data,
-                },
+              incomingEvents.push({
+                uid,
+                summary,
+                description,
+                location,
+                startDate,
+                endDate,
+                isAllDay,
+                timezone: originalTz,
+                rrule,
+                etag: calObj.etag || null,
+                rawIcs: calObj.data,
               });
 
               totalSyncedEvents++;
             }
           } catch (parseErr) {
+            parseErrors++;
             console.error("Error parsing ICS object:", parseErr);
           }
         }
 
-        // Prune remote-deleted events within the sync window
-        if (activeUids.size > 0) {
+        await this.persistCalendarEvents(dbCalendar.id, incomingEvents, cancelledUids);
+
+        // Prune remote-deleted events within the sync window (and deleted recurring masters),
+        // including when all events were deleted (activeUids.size === 0).
+        if (shouldPruneCalendarEvents({ parseErrors, activeUidCount: activeUids.size })) {
           await prisma.calendarEvent.deleteMany({
             where: {
               calendarId: dbCalendar.id,
-              startDate: {
-                gte: new Date(timeRange.start),
-                lte: new Date(timeRange.end),
-              },
-              uid: {
-                notIn: Array.from(activeUids),
-              },
+              OR: [
+                {
+                  startDate: {
+                    gte: new Date(timeRange.start),
+                    lte: new Date(timeRange.end),
+                  },
+                },
+                {
+                  rrule: { not: null },
+                },
+              ],
+              ...(activeUids.size > 0 ? { uid: { notIn: Array.from(activeUids) } } : {}),
             },
           });
         }
@@ -348,9 +591,10 @@ export class CaldavWorker {
   /**
    * Syncs calendar events from an iCal / ICS feed URL (such as Google Calendar Secret Address or webcal subscription)
    */
-  async syncIcsFeed(account: any, icsUrl: string): Promise<{ success: boolean; eventCount: number; error?: string }> {
+  async syncIcsFeed(account: any, icsUrl: string): Promise<SyncResult> {
     try {
       const res = await fetch(icsUrl, {
+        cache: "no-store",
         headers: {
           "User-Agent": "OmniMail/1.0 (CalDAV/iCal Sync)",
           "Accept": "text/calendar, application/calendar+xml, text/plain, */*",
@@ -397,6 +641,9 @@ export class CaldavWorker {
       const vevents = comp.getAllSubcomponents("vevent");
       let totalSyncedEvents = 0;
       const activeUids = new Set<string>();
+      const incomingEvents: IncomingCalendarEvent[] = [];
+      const cancelledUids: string[] = [];
+      let parseErrors = 0;
 
       for (const vevent of vevents) {
         try {
@@ -405,12 +652,7 @@ export class CaldavWorker {
           const uid = event.uid || `event-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
           if (status === "CANCELLED") {
-            await prisma.calendarEvent.deleteMany({
-              where: {
-                calendarId: dbCalendar.id,
-                uid,
-              },
-            });
+            cancelledUids.push(uid);
             continue;
           }
 
@@ -425,52 +667,34 @@ export class CaldavWorker {
           const isAllDay = Boolean(event.startDate && event.startDate.isDate);
           const rrule = vevent.getFirstPropertyValue("rrule")?.toString() || null;
 
-          await prisma.calendarEvent.upsert({
-            where: {
-              calendarId_uid: {
-                calendarId: dbCalendar.id,
-                uid,
-              },
-            },
-            update: {
-              summary,
-              description,
-              location,
-              startDate,
-              endDate,
-              isAllDay,
-              timezone: originalTz,
-              rrule,
-              rawIcs: vevent.toString(),
-            },
-            create: {
-              calendarId: dbCalendar.id,
-              uid,
-              summary,
-              description,
-              location,
-              startDate,
-              endDate,
-              isAllDay,
-              timezone: originalTz,
-              rrule,
-              rawIcs: vevent.toString(),
-            },
+          incomingEvents.push({
+            uid,
+            summary,
+            description,
+            location,
+            startDate,
+            endDate,
+            isAllDay,
+            timezone: originalTz,
+            rrule,
+            etag: null,
+            rawIcs: vevent.toString(),
           });
           totalSyncedEvents++;
         } catch (itemErr) {
+          parseErrors++;
           console.error("Error parsing vevent in ICS feed:", itemErr);
         }
       }
 
-      // Prune remote-deleted events from this feed
-      if (activeUids.size > 0) {
+      await this.persistCalendarEvents(dbCalendar.id, incomingEvents, cancelledUids);
+
+      // Prune remote-deleted events from this feed, including when feed has 0 events
+      if (shouldPruneCalendarEvents({ parseErrors, activeUidCount: activeUids.size })) {
         await prisma.calendarEvent.deleteMany({
           where: {
             calendarId: dbCalendar.id,
-            uid: {
-              notIn: Array.from(activeUids),
-            },
+            ...(activeUids.size > 0 ? { uid: { notIn: Array.from(activeUids) } } : {}),
           },
         });
       }
@@ -491,7 +715,7 @@ export class CaldavWorker {
     endpointUrl?: string,
     calUser?: string,
     calPass?: string
-  ): Promise<{ success: boolean; eventCount: number; error?: string }> {
+  ): Promise<SyncResult> {
     try {
       const username = calUser || account.caldavUser || account.imapUser || account.emailAddress;
       const rawEnc = calPass || account.caldavPassEnc || account.imapPassEnc;
@@ -522,6 +746,7 @@ export class CaldavWorker {
 
       const res = await fetch(url, {
         method: "REPORT",
+        cache: "no-store",
         headers: {
           Authorization: `Basic ${auth}`,
           "Content-Type": "application/xml; charset=utf-8",
@@ -539,6 +764,13 @@ export class CaldavWorker {
       }
 
       const text = await res.text();
+      if (!isValidCalDavMultistatus(text)) {
+        return {
+          success: false,
+          eventCount: 0,
+          error: "Invalid CalDAV multistatus response",
+        };
+      }
 
       // Find or create local Calendar representation
       const calendarName = `${account.label || account.emailAddress} (Google)`;
@@ -578,6 +810,9 @@ export class CaldavWorker {
       let match;
       let totalSyncedEvents = 0;
       const activeUids = new Set<string>();
+      const incomingEvents: IncomingCalendarEvent[] = [];
+      const cancelledUids: string[] = [];
+      let parseErrors = 0;
 
       const unescapeXml = (str: string) =>
         str
@@ -602,12 +837,7 @@ export class CaldavWorker {
             const uid = recurrenceId ? `${baseUid}#${recurrenceId}` : baseUid;
 
             if (status === "CANCELLED") {
-              await prisma.calendarEvent.deleteMany({
-                where: {
-                  calendarId: dbCalendar.id,
-                  uid,
-                },
-              });
+              cancelledUids.push(uid);
               continue;
             }
 
@@ -622,54 +852,36 @@ export class CaldavWorker {
             const isAllDay = Boolean(event.startDate && event.startDate.isDate);
             const rrule = vevent.getFirstPropertyValue("rrule")?.toString() || null;
 
-            await prisma.calendarEvent.upsert({
-              where: {
-                calendarId_uid: {
-                  calendarId: dbCalendar.id,
-                  uid,
-                },
-              },
-              update: {
-                summary,
-                description,
-                location,
-                startDate,
-                endDate,
-                isAllDay,
-                timezone: originalTz,
-                rrule,
-                rawIcs: vevent.toString(),
-              },
-              create: {
-                calendarId: dbCalendar.id,
-                uid,
-                summary,
-                description,
-                location,
-                startDate,
-                endDate,
-                isAllDay,
-                timezone: originalTz,
-                rrule,
-                rawIcs: vevent.toString(),
-              },
+            incomingEvents.push({
+              uid,
+              summary,
+              description,
+              location,
+              startDate,
+              endDate,
+              isAllDay,
+              timezone: originalTz,
+              rrule,
+              etag: null,
+              rawIcs: vevent.toString(),
             });
 
             totalSyncedEvents++;
           }
         } catch (itemErr) {
-          // Skip invalid single calendar entry
+          parseErrors++;
+          console.error("Error parsing Google CalDAV entry:", itemErr);
         }
       }
 
-      // Prune remote-deleted, split-out, or cancelled events
-      if (activeUids.size > 0) {
+      await this.persistCalendarEvents(dbCalendar.id, incomingEvents, cancelledUids);
+
+      // Prune remote-deleted, split-out, or cancelled events (including when all events were deleted)
+      if (shouldPruneCalendarEvents({ parseErrors, activeUidCount: activeUids.size })) {
         await prisma.calendarEvent.deleteMany({
           where: {
             calendarId: dbCalendar.id,
-            uid: {
-              notIn: Array.from(activeUids),
-            },
+            ...(activeUids.size > 0 ? { uid: { notIn: Array.from(activeUids) } } : {}),
           },
         });
       }
@@ -720,8 +932,6 @@ export class CaldavWorker {
       }
 
       const account = calendar.account;
-      const isGoogle = isGoogleAccount(account);
-
       const username = account.caldavUser || account.imapUser || account.emailAddress;
       const passEnc = account.caldavPassEnc || account.imapPassEnc;
       if (!username || !passEnc) {
@@ -871,5 +1081,13 @@ export class CaldavWorker {
   }
 }
 
-export const caldavWorker = new CaldavWorker();
+const globalForCaldav = globalThis as unknown as {
+  __omnimailCaldavWorker: CaldavWorker | undefined;
+};
+
+export const caldavWorker =
+  globalForCaldav.__omnimailCaldavWorker ?? new CaldavWorker();
+
+globalForCaldav.__omnimailCaldavWorker = caldavWorker;
+
 export default caldavWorker;

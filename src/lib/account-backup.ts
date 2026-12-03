@@ -17,6 +17,7 @@ export interface ExportedAccount {
   caldavUser?: string | null;
   caldavPassword?: string | null;
   syncActive?: boolean;
+  calendarSyncActive?: boolean;
   syncIntervalMinutes?: number;
   enableIdle?: boolean;
   syncMaxMessages?: number;
@@ -75,6 +76,7 @@ export function serializeAccountsForExport(
     caldavUser?: string | null;
     caldavPassEnc?: string | null;
     syncActive?: boolean;
+    calendarSyncActive?: boolean;
     syncIntervalMinutes?: number;
     enableIdle?: boolean;
     syncMaxMessages?: number;
@@ -123,6 +125,7 @@ export function serializeAccountsForExport(
       caldavUser: acc.caldavUser || null,
       caldavPassword: caldavPassword || undefined,
       syncActive: acc.syncActive ?? true,
+      calendarSyncActive: acc.calendarSyncActive ?? true,
       syncIntervalMinutes: acc.syncIntervalMinutes ?? 5,
       enableIdle: acc.enableIdle ?? true,
       syncMaxMessages: acc.syncMaxMessages ?? 100,
@@ -200,6 +203,7 @@ export function parseBackupPayload(data: unknown): {
       caldavUser: item.caldavUser ? String(item.caldavUser).trim() : null,
       caldavPassword: calPass ? String(calPass) : undefined,
       syncActive: item.syncActive !== undefined ? Boolean(item.syncActive) : true,
+      calendarSyncActive: item.calendarSyncActive !== undefined ? Boolean(item.calendarSyncActive) : true,
       syncIntervalMinutes: Number(item.syncIntervalMinutes) || 5,
       enableIdle: item.enableIdle !== undefined ? Boolean(item.enableIdle) : true,
       syncMaxMessages: Number(item.syncMaxMessages) || 100,

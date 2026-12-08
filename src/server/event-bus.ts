@@ -9,6 +9,7 @@ export interface StreamEvent {
     | "folder-updated"
     | "calendar-updated"
     | "scheduled-updated"
+    | "accounts-changed"
     | "heartbeat";
   data: any;
   timestamp: string;
@@ -34,10 +35,9 @@ const globalForEventBus = globalThis as unknown as {
   mailEventBus: MailEventBus | undefined;
 };
 
-export const eventBus = globalForEventBus.mailEventBus ?? new MailEventBus();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForEventBus.mailEventBus = eventBus;
-}
+// Kept on globalThis in every environment, not just dev: route handlers and
+// instrumentation can be bundled separately, and a second bus would mean a
+// worker broadcasting into a bus no SSE stream listens to.
+export const eventBus = (globalForEventBus.mailEventBus ??= new MailEventBus());
 
 export default eventBus;

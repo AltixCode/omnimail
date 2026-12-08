@@ -6,6 +6,7 @@ import { getOrCreateDefaultUser } from "@/lib/user";
 
 import caldavWorker, { hasCalendarSupport } from "@/server/caldav-worker";
 import eventBus from "@/server/event-bus";
+import { logActivity } from "@/lib/activity-log";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +20,7 @@ export async function DELETE(
 
     const existing = await prisma.mailAccount.findUnique({
       where: { id },
-      select: { userId: true },
+      select: { userId: true, emailAddress: true },
     });
     if (!existing || existing.userId !== user.id) {
       return NextResponse.json({ error: "Account not found" }, { status: 404 });
@@ -31,6 +32,15 @@ export async function DELETE(
 
     await prisma.mailAccount.delete({
       where: { id },
+    });
+
+    eventBus.broadcast("accounts-changed", { userId: user.id, accountId: id, change: "deleted" });
+    await logActivity({
+      userId: user.id,
+      category: "account",
+      action: "delete",
+      status: "success",
+      message: `Removed ${existing.emailAddress}`,
     });
 
     return NextResponse.json({ success: true });
@@ -49,7 +59,7 @@ export async function PATCH(
 
     const existing = await prisma.mailAccount.findUnique({
       where: { id },
-      select: { userId: true },
+      select: { userId: true, syncActive: true, emailAddress: true },
     });
     if (!existing || existing.userId !== user.id) {
       return NextResponse.json({ error: "Account not found" }, { status: 404 });
@@ -132,6 +142,30 @@ export async function PATCH(
     // Restart workers if account is active
     await imapWorkerPool.stopAccount(id);
     caldavWorker.stopAccount(id);
+
+    eventBus.broadcast("accounts-changed", { userId: user.id, accountId: id, change: "updated" });
+    const changedFields = Object.keys(dataToUpdate).filter(
+      (k) => !["syncStatus", "lastError"].includes(k),
+    );
+    await logActivity({
+      userId: user.id,
+      accountId: id,
+      category: "account",
+      action:
+        existing.syncActive !== updated.syncActive
+          ? updated.syncActive
+            ? "enable"
+            : "disable"
+          : "update",
+      status: "success",
+      message:
+        existing.syncActive !== updated.syncActive
+          ? `${updated.syncActive ? "Enabled" : "Disabled"} sync for ${updated.emailAddress}${
+              updated.syncActive ? "" : ": no new mail, counts or notifications from it"
+            }`
+          : `Updated settings for ${updated.emailAddress}`,
+      details: { fields: changedFields },
+    });
 
     if (updated.syncActive) {
       setTimeout(async () => {

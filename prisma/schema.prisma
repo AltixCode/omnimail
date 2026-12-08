@@ -26,6 +26,7 @@ model User {
   trustedSenders TrustedSender[]
   deviceTokens   DevicePushToken[]
   scheduledEmails ScheduledEmail[]
+  activityLogs   ActivityLog[]
 }
 
 model MailAccount {
@@ -269,3 +270,25 @@ model ScheduledAttachment {
 }
 
 
+
+// Per-user audit trail of everything OmniMail does on the user's behalf:
+// sends (SMTP accept, Sent-copy append/store), syncs, IMAP actions, account
+// changes and client-reported failures. Never holds credentials or bodies.
+model ActivityLog {
+  id            String   @id @default(cuid())
+  userId        String
+  accountId     String?
+  category      String   // "send" | "sync" | "action" | "account" | "scheduled" | "client"
+  action        String   // e.g. "smtp", "sent-copy-append", "imap-sync", "archive"
+  status        String   // "started" | "success" | "failure" | "retry" | "info"
+  message       String
+  details       String?  // JSON, sanitized
+  correlationId String?  // groups the steps of one operation (e.g. a send's idempotency key)
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, category, createdAt])
+  @@index([userId, correlationId])
+  @@index([createdAt])
+}

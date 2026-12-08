@@ -17,13 +17,15 @@ export async function GET(req: NextRequest) {
       orderBy: { createdAt: "asc" },
     });
 
-    // Compute unified counts
-    const inboxFolders = accounts.flatMap((a) =>
+    // Unified counts cover only accounts with sync enabled; a disabled
+    // account keeps its folders (and own counts) but adds nothing to the totals.
+    const activeAccounts = accounts.filter((a) => a.syncActive);
+    const inboxFolders = activeAccounts.flatMap((a) =>
       a.folders.filter((f) => f.specialUse === "\\Inbox" || f.path.toUpperCase() === "INBOX")
     );
     const totalInboxUnread = inboxFolders.reduce((acc, f) => acc + f.unreadCount, 0);
 
-    const spamFolders = accounts.flatMap((a) =>
+    const spamFolders = activeAccounts.flatMap((a) =>
       a.folders.filter(
         (f) =>
           f.specialUse === "\\Junk" ||
@@ -36,7 +38,7 @@ export async function GET(req: NextRequest) {
     const totalSpamUnread = spamFolders.reduce((acc, f) => acc + f.unreadCount, 0);
     const totalSpamCount = spamFolders.reduce((acc, f) => acc + f.totalCount, 0);
 
-    const draftFolders = accounts.flatMap((a) =>
+    const draftFolders = activeAccounts.flatMap((a) =>
       a.folders.filter(
         (f) =>
           f.specialUse === "\\Drafts" ||
@@ -66,6 +68,7 @@ export async function GET(req: NextRequest) {
         label: a.label,
         emailAddress: a.emailAddress,
         syncStatus: a.syncStatus,
+        syncActive: a.syncActive,
         lastSyncAt: a.lastSyncAt,
         folders: a.folders,
       })),

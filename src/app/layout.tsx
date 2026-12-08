@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { connection } from "next/server";
 import { ErrorTracking } from "@/components/shared/error-tracking";
+import { Toaster } from "@/components/common/Toaster";
 import { AltixAnalyticsLoader } from "@/components/shared/altix-analytics";
 import "./globals.css";
 
@@ -86,6 +87,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
       <body className="min-h-full flex flex-col bg-slate-950 text-slate-100">
         {children}
         <ErrorTracking dsn={browserErrorTrackDsn} />
+        <Toaster />
         <AltixAnalyticsLoader websiteId={analyticsWebsiteId} />
       </body>
     </html>

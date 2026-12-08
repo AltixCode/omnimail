@@ -80,6 +80,9 @@ import {
   escapeHtml,
 } from "@/lib/email-quote";
 import { resolveReplyRecipients } from "@/lib/email-reply";
+import { apiJson, postJson, runAction } from "@/lib/client-actions";
+import { sendWithFeedback } from "@/lib/send-client";
+import { toast } from "@/lib/toast";
 import {
   buildNotificationUrl,
   parseNotificationTarget,
@@ -1572,6 +1575,40 @@ export default function OmniMailApp() {
   // Real-Time Live Stream SSE Integration
   const { isConnected, notificationPermission, requestNotificationPermission } =
     useLiveStream({
+      onAccountsChanged: () => {
+        loadAccountsAndFolders();
+        loadMessages(true, false);
+      },
+      onScheduledUpdated: (data) => {
+        if (data?.action === "sent") {
+          toast.success("Scheduled message sent", {
+            description: data.subject ? `"${data.subject}" · saved to Sent` : "Saved to Sent",
+          });
+        } else if (data?.action === "retrying") {
+          toast.warning("Scheduled message delayed", {
+            description: `${data.error || "Temporary error"}. OmniMail will retry automatically.`,
+          });
+        } else if (data?.action === "failed") {
+          const cleanId = String(data.id || "");
+          toast.error("Scheduled message failed", {
+            description: data.error || "The mail server refused it.",
+            action: cleanId
+              ? {
+                  label: "Retry",
+                  onClick: () =>
+                    void runAction({
+                      label: "Send now",
+                      loading: "Sending…",
+                      success: "Message sent",
+                      run: () =>
+                        apiJson(`/api/messages/scheduled/${cleanId}/send-now`, { method: "POST" }),
+                    }).then(() => loadMessages(true, false)),
+                }
+              : undefined,
+          });
+        }
+        loadAccountsAndFolders();
+      },
       onNewMessage: (data) => {
         // Coalesce rapid backfill or batch events to prevent UI thrashing
         if (newMessageDebounceTimerRef.current) {
@@ -1735,18 +1772,42 @@ export default function OmniMailApp() {
   const handleTriggerSync = async () => {
     setIsSyncing(true);
     try {
-      await fetch("/api/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: selectedAccountId || undefined }),
+      await runAction({
+        label: "Sync",
+        loading: "Syncing mail…",
+        run: () =>
+          postJson<{ results?: Array<{ label: string; mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
+            "/api/sync",
+            { accountId: selectedAccountId || undefined },
+          ),
+        success: (data) => {
+          const failed = (data.results || []).filter((r) => r.mail && r.mail.success === false);
+          if (failed.length > 0) {
+            toast.warning(`Sync finished with ${failed.length} account error(s)`, {
+              description: failed.map((f) => `${f.label}: ${f.mail?.error || "failed"}`).join(" · "),
+              action: { label: "Retry", onClick: () => void handleTriggerSync() },
+            });
+            return null;
+          }
+          const fresh = (data.results || []).reduce((n, r) => n + (r.mail?.newCount || 0), 0);
+          return fresh > 0 ? `Synced · ${fresh} new message${fresh === 1 ? "" : "s"}` : "Mail is up to date";
+        },
       });
       await Promise.all([loadAccountsAndFolders(), loadMessages(true, false)]);
-    } catch (err) {
-      console.error("Error running sync:", err);
     } finally {
       setIsSyncing(false);
     }
   };
+
+  const patchMessage = (msgId: string, body: Record<string, unknown>) =>
+    apiJson(`/api/messages/${msgId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const accountOfMessage = (msgId: string) =>
+    messages.find((m) => m.id === msgId)?.accountId ?? null;
 
   // Toggle Star on Message
   const handleToggleStar = async (
@@ -1756,119 +1817,87 @@ export default function OmniMailApp() {
   ) => {
     e?.stopPropagation();
     const newVal = !currentVal;
+    const apply = (val: boolean) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, isStarred: val } : m)),
+      );
+      setFullMessage((prev) =>
+        prev && prev.id === msgId ? { ...prev, isStarred: val } : prev,
+      );
+    };
 
-    // Optimistic update
-    setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, isStarred: newVal } : m)),
-    );
-    if (fullMessage?.id === msgId) {
-      setFullMessage((prev) => (prev ? { ...prev, isStarred: newVal } : null));
-    }
-
-    try {
-      await fetch(`/api/messages/${msgId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isStarred: newVal }),
-      });
-    } catch (err) {
-      console.error("Error toggling star:", err);
-    }
+    apply(newVal); // optimistic
+    const ok = await runAction({
+      label: newVal ? "Star" : "Unstar",
+      run: () => patchMessage(msgId, { isStarred: newVal }),
+      success: newVal ? "Starred" : "Star removed",
+      accountId: accountOfMessage(msgId),
+    });
+    if (ok === undefined) apply(currentVal); // revert on final failure
   };
 
   // Toggle Read / Unread
   const handleToggleRead = async (msgId: string, currentVal: boolean) => {
     const newVal = !currentVal;
-    setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, isRead: newVal } : m)),
-    );
-    if (fullMessage?.id === msgId) {
-      setFullMessage((prev) => (prev ? { ...prev, isRead: newVal } : null));
-    }
+    const apply = (val: boolean) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, isRead: val } : m)),
+      );
+      setFullMessage((prev) =>
+        prev && prev.id === msgId ? { ...prev, isRead: val } : prev,
+      );
+    };
+    apply(newVal);
+    const ok = await runAction({
+      label: newVal ? "Mark as read" : "Mark as unread",
+      run: () => patchMessage(msgId, { isRead: newVal }),
+      success: newVal ? "Marked as read" : "Marked as unread",
+      accountId: accountOfMessage(msgId),
+    });
+    if (ok === undefined) apply(currentVal);
+    loadAccountsAndFolders();
+  };
 
-    try {
-      await fetch(`/api/messages/${msgId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isRead: newVal }),
-      });
-      loadAccountsAndFolders();
-    } catch (err) {
-      console.error("Error toggling read:", err);
+  const removeFromListAfter = async (
+    msgId: string,
+    label: string,
+    success: string,
+    run: () => Promise<unknown>,
+  ) => {
+    const accountId = accountOfMessage(msgId);
+    const ok = await runAction({ label, run, success, accountId });
+    if (ok === undefined) return;
+    captureMessagesScrollAnchor();
+    setMessages((prev) => prev.filter((m) => m.id !== msgId));
+    if (selectedMessageId === msgId) {
+      handleClearSelectedMessage();
     }
+    loadAccountsAndFolders();
   };
 
   // Move Message to Trash / Delete
-  const handleDeleteMessage = async (msgId: string) => {
-    try {
-      await fetch(`/api/messages/${msgId}`, { method: "DELETE" });
-      captureMessagesScrollAnchor();
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
-      if (selectedMessageId === msgId) {
-        handleClearSelectedMessage();
-      }
-      loadAccountsAndFolders();
-    } catch (err) {
-      console.error("Error deleting message:", err);
-    }
-  };
+  const handleDeleteMessage = (msgId: string) =>
+    removeFromListAfter(msgId, "Delete", "Moved to Trash", () =>
+      apiJson(`/api/messages/${msgId}`, { method: "DELETE" }),
+    );
 
   // Archive Single Message
-  const handleArchiveMessage = async (msgId: string) => {
-    try {
-      await fetch("/api/messages/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messageIds: [msgId], action: "archive" }),
-      });
-      captureMessagesScrollAnchor();
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
-      if (selectedMessageId === msgId) {
-        handleClearSelectedMessage();
-      }
-      loadAccountsAndFolders();
-    } catch (err) {
-      console.error("Error archiving message:", err);
-    }
-  };
+  const handleArchiveMessage = (msgId: string) =>
+    removeFromListAfter(msgId, "Archive", "Archived", () =>
+      postJson("/api/messages/batch", { messageIds: [msgId], action: "archive" }),
+    );
 
   // Move Single Message to Spam
-  const handleSpamMessage = async (msgId: string) => {
-    try {
-      await fetch("/api/messages/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messageIds: [msgId], action: "spam" }),
-      });
-      captureMessagesScrollAnchor();
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
-      if (selectedMessageId === msgId) {
-        handleClearSelectedMessage();
-      }
-      loadAccountsAndFolders();
-    } catch (err) {
-      console.error("Error moving message to spam:", err);
-    }
-  };
+  const handleSpamMessage = (msgId: string) =>
+    removeFromListAfter(msgId, "Move to Spam", "Moved to Spam", () =>
+      postJson("/api/messages/batch", { messageIds: [msgId], action: "spam" }),
+    );
 
   // Mark Single Message as Not Spam (move back to Inbox)
-  const handleNotSpamMessage = async (msgId: string) => {
-    try {
-      await fetch("/api/messages/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messageIds: [msgId], action: "inbox" }),
-      });
-      captureMessagesScrollAnchor();
-      setMessages((prev) => prev.filter((m) => m.id !== msgId));
-      if (selectedMessageId === msgId) {
-        handleClearSelectedMessage();
-      }
-      loadAccountsAndFolders();
-    } catch (err) {
-      console.error("Error moving message out of spam:", err);
-    }
-  };
+  const handleNotSpamMessage = (msgId: string) =>
+    removeFromListAfter(msgId, "Not spam", "Moved to Inbox", () =>
+      postJson("/api/messages/batch", { messageIds: [msgId], action: "inbox" }),
+    );
 
   // Reset multi-selection when view or search query changes
   useEffect(() => {
@@ -2058,28 +2087,32 @@ export default function OmniMailApp() {
       }
     }
 
+    const n = idsToProcess.length;
+    const noun = `${n} message${n === 1 ? "" : "s"}`;
+    const labels: Record<typeof action, [string, string]> = {
+      "mark-read": [`Mark ${noun} as read`, `Marked ${noun} as read`],
+      "mark-unread": [`Mark ${noun} as unread`, `Marked ${noun} as unread`],
+      star: [`Star ${noun}`, `Starred ${noun}`],
+      unstar: [`Unstar ${noun}`, `Removed star from ${noun}`],
+      trash: [`Move ${noun} to Trash`, `Moved ${noun} to Trash`],
+      archive: [`Archive ${noun}`, `Archived ${noun}`],
+      inbox: [`Move ${noun} to Inbox`, `Moved ${noun} to Inbox`],
+      spam: [`Move ${noun} to Spam`, `Moved ${noun} to Spam`],
+      delete: [`Delete ${noun} permanently`, `Deleted ${noun}`],
+    };
     try {
-      const res = await fetch("/api/messages/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messageIds: idsToProcess,
-          action,
-        }),
+      const ok = await runAction({
+        label: labels[action][0],
+        success: labels[action][1],
+        loading: n > 20 ? `${labels[action][0]}…` : undefined,
+        run: () => postJson("/api/messages/batch", { messageIds: idsToProcess, action }),
       });
-
-      if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.error || "Batch action failed");
+      if (ok !== undefined) {
+        setSelectedMessageIds(new Set());
+        setLastSelectedMessageIndex(null);
       }
-
-      setSelectedMessageIds(new Set());
-      setLastSelectedMessageIndex(null);
+      // Reload either way: on failure this restores the optimistic changes.
       await Promise.all([loadMessages(true, false), loadAccountsAndFolders()]);
-    } catch (err: any) {
-      console.error("Batch action failed:", err);
-      alert("Batch action failed: " + err.message);
-      loadMessages(true, false);
     } finally {
       setIsBatchProcessing(false);
     }
@@ -2137,32 +2170,33 @@ export default function OmniMailApp() {
       return next;
     });
 
+    const payload =
+      typeof destination === "string"
+        ? { messageIds: ids, action: destination }
+        : {
+            messageIds: ids,
+            action: "move",
+            folderId: destination.folderId,
+          };
+    const where =
+      typeof destination === "string"
+        ? destination === "inbox"
+          ? "Inbox"
+          : destination === "archive"
+            ? "Archive"
+            : destination === "spam"
+              ? "Spam"
+              : "Trash"
+        : destination.folderName || "folder";
+    const noun = `${ids.length} message${ids.length === 1 ? "" : "s"}`;
     try {
-      const payload =
-        typeof destination === "string"
-          ? { messageIds: ids, action: destination }
-          : {
-              messageIds: ids,
-              action: "move",
-              folderId: destination.folderId,
-            };
-
-      const res = await fetch("/api/messages/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      await runAction({
+        label: `Move ${noun} to ${where}`,
+        success: `Moved ${noun} to ${where}`,
+        run: () => postJson("/api/messages/batch", payload),
       });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to move messages");
-      }
-
+      // Reload either way: on failure this brings the messages back.
       await Promise.all([loadMessages(true, false), loadAccountsAndFolders()]);
-    } catch (err: any) {
-      console.error("Move messages failed:", err);
-      alert("Failed to move message(s): " + err.message);
-      await loadMessages(true, false);
     } finally {
       setIsBatchProcessing(false);
     }
@@ -2286,10 +2320,8 @@ export default function OmniMailApp() {
       const bodyHtml = `<div>${escapeHtml(quickReplyText).replace(/\n/g, "<br>")}</div><br>${quotedHtml}`;
       const bodyText = `${quickReplyText}${quotedText}`;
 
-      const res = await fetch("/api/messages/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const sent = await sendWithFeedback(
+        {
           accountId: targetMsg.accountId,
           to: [recipientAddress],
           subject: targetMsg.subject?.toLowerCase().startsWith("re:")
@@ -2300,10 +2332,11 @@ export default function OmniMailApp() {
           inReplyTo: targetMsg.messageId || undefined,
           references: targetMsg.messageId || targetMsg.threadId || undefined,
           threadId: targetMsg.threadId || targetMsg.messageId || undefined,
-        }),
-      });
+        },
+        { label: "Send reply" },
+      );
 
-      if (res.ok) {
+      if (sent) {
         setQuickReplyText("");
         if (selectedMessageId) {
           fetch(`/api/messages/${selectedMessageId}`)
@@ -2321,12 +2354,8 @@ export default function OmniMailApp() {
         }
         loadMessages(true, false);
         loadAccountsAndFolders();
-      } else {
-        const data = await res.json();
-        alert("Failed to send: " + (data.error || "Unknown error"));
       }
-    } catch (err: any) {
-      alert("Error sending quick reply: " + err.message);
+      // On failure the reply text stays in the box and the toast offers Retry.
     } finally {
       setIsSendingQuickReply(false);
     }
@@ -4060,17 +4089,16 @@ export default function OmniMailApp() {
                           <button
                             onClick={async () => {
                               if (!confirm("Are you sure you want to discard this draft?")) return;
-                              try {
-                                const res = await fetch(`/api/messages/draft?id=${activeDisplayMessage.id}`, {
-                                  method: "DELETE",
-                                });
-                                if (!res.ok) throw new Error("Failed to discard draft");
-                                handleClearSelectedMessage();
-                                loadMessages(true, false);
-                                loadAccountsAndFolders();
-                              } catch (err: any) {
-                                alert(err.message || "Failed to discard draft");
-                              }
+                              const draftMsgId = activeDisplayMessage.id;
+                              const ok = await runAction({
+                                label: "Discard draft",
+                                success: "Draft discarded",
+                                run: () => apiJson(`/api/messages/draft?id=${draftMsgId}`, { method: "DELETE" }),
+                              });
+                              if (ok === undefined) return;
+                              handleClearSelectedMessage();
+                              loadMessages(true, false);
+                              loadAccountsAndFolders();
                             }}
                             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
                             title="Discard draft"
@@ -4096,17 +4124,16 @@ export default function OmniMailApp() {
 
                           <button
                             onClick={async () => {
-                              try {
-                                const cleanId = activeDisplayMessage.id.replace(/^sched_/, "");
-                                const res = await fetch(`/api/messages/scheduled/${cleanId}/send-now`, {
-                                  method: "POST",
-                                });
-                                if (!res.ok) throw new Error("Failed to send scheduled message now");
-                                loadMessages(true, false);
-                                loadAccountsAndFolders();
-                              } catch (err: any) {
-                                alert(err.message || "Failed to send scheduled message now");
-                              }
+                              const cleanId = activeDisplayMessage.id.replace(/^sched_/, "");
+                              await runAction({
+                                label: "Send now",
+                                loading: "Sending…",
+                                success: "Message sent",
+                                successDescription: () => "Saved to Sent",
+                                run: () => apiJson(`/api/messages/scheduled/${cleanId}/send-now`, { method: "POST" }),
+                              });
+                              loadMessages(true, false);
+                              loadAccountsAndFolders();
                             }}
                             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-lg transition-colors border border-slate-200"
                             title="Send right now"
@@ -4118,15 +4145,16 @@ export default function OmniMailApp() {
                           <button
                             onClick={async () => {
                               if (!confirm("Are you sure you want to cancel this scheduled email?")) return;
-                              try {
-                                const cleanId = activeDisplayMessage.id.replace(/^sched_/, "");
-                                await fetch(`/api/messages/scheduled/${cleanId}`, { method: "DELETE" });
-                                handleClearSelectedMessage();
-                                loadMessages(true, false);
-                                loadAccountsAndFolders();
-                              } catch (err: any) {
-                                alert(err.message || "Failed to cancel scheduled email");
-                              }
+                              const cleanId = activeDisplayMessage.id.replace(/^sched_/, "");
+                              const ok = await runAction({
+                                label: "Cancel scheduled send",
+                                success: "Scheduled send cancelled",
+                                run: () => apiJson(`/api/messages/scheduled/${cleanId}`, { method: "DELETE" }),
+                              });
+                              if (ok === undefined) return;
+                              handleClearSelectedMessage();
+                              loadMessages(true, false);
+                              loadAccountsAndFolders();
                             }}
                             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
                             title="Cancel scheduled send"

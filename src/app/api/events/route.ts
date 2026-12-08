@@ -3,10 +3,21 @@ import eventBus, { StreamEvent } from "@/server/event-bus";
 import imapWorkerPool from "@/server/imap-worker";
 import caldavWorker from "@/server/caldav-worker";
 import scheduledEmailWorker from "@/server/scheduled-worker";
+import { getOrCreateDefaultUser } from "@/lib/user";
+import { createEventGate } from "@/server/event-scope";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  let userId: string;
+  try {
+    userId = (await getOrCreateDefaultUser(req)).id;
+  } catch {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  // Only this user's events, and no new mail from accounts they disabled.
+  const gate = createEventGate(userId);
+
   // Start background IDLE listeners, periodic CalDAV sync, and scheduled email worker
   imapWorkerPool.startAllActive().catch((err) => {
     console.error("Error auto-starting active IMAP idle workers:", err);
@@ -29,12 +40,16 @@ export async function GET(req: NextRequest) {
       controller.enqueue(encoder.encode(initMessage));
 
       const onStreamEvent = (event: StreamEvent) => {
-        try {
-          const chunk = `data: ${JSON.stringify(event)}\n\n`;
-          controller.enqueue(encoder.encode(chunk));
-        } catch (err) {
-          console.error("Error pushing SSE event:", err);
-        }
+        gate
+          .allow(event)
+          .then((ok) => {
+            if (!ok) return;
+            const chunk = `data: ${JSON.stringify(event)}\n\n`;
+            controller.enqueue(encoder.encode(chunk));
+          })
+          .catch((err) => {
+            console.error("Error pushing SSE event:", err);
+          });
       };
 
       eventBus.on("stream-event", onStreamEvent);

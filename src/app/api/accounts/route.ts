@@ -3,6 +3,8 @@ import prisma from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import imapWorkerPool from "@/server/imap-worker";
+import eventBus from "@/server/event-bus";
+import { logActivity } from "@/lib/activity-log";
 import caldavWorker, { hasCalendarSupport } from "@/server/caldav-worker";
 
 export const dynamic = "force-dynamic";
@@ -136,6 +138,17 @@ export async function POST(req: NextRequest) {
         syncFolderScope: String(syncFolderScope) || "all",
         caldavSyncIntervalMinutes: Number(caldavSyncIntervalMinutes) || 15,
       },
+    });
+
+    eventBus.broadcast("accounts-changed", { userId: user.id, accountId: account.id, change: "created" });
+    await logActivity({
+      userId: user.id,
+      accountId: account.id,
+      category: "account",
+      action: "create",
+      status: "success",
+      message: `Connected ${account.emailAddress}${account.syncActive ? "" : " (sync disabled)"}`,
+      details: { imapHost: account.imapHost, smtpHost: account.smtpHost },
     });
 
     // Kick off background initial sync & IDLE loop

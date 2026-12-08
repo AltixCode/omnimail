@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { parseSearchQuery } from "@/lib/search-query";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import scheduledEmailWorker from "@/server/scheduled-worker";
+import { messageAccountScope } from "@/lib/account-scope";
 
 export const dynamic = "force-dynamic";
 
@@ -25,9 +26,11 @@ export async function GET(req: NextRequest) {
     );
     const skip = (page - 1) * limit;
 
-    const where: Prisma.MessageWhereInput = {
-      account: { userId: user.id, syncActive: true },
-    };
+    // Unified views leave out accounts with sync disabled; an explicitly
+    // chosen account (even a disabled one) shows what is stored for it.
+    const where: Prisma.MessageWhereInput = messageAccountScope(user.id, accountId, {
+      explicitFolder: Boolean(folderId && folderId !== "scheduled"),
+    });
     const andConditions: Prisma.MessageWhereInput[] = [];
 
     // Parse query string if present (supports Gmail operators: from:, to:, subject:, larger:, etc.)
@@ -64,10 +67,6 @@ export async function GET(req: NextRequest) {
           totalPages: Math.ceil(totalCount / limit) || 1,
         },
       });
-    }
-
-    if (accountId) {
-      where.accountId = accountId;
     }
 
     if (folderId) {

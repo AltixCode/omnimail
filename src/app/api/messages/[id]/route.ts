@@ -360,7 +360,7 @@ export async function PATCH(
         }
       }
 
-      if (typeof existing.uid === "number" && existing.uid < 1000000) {
+      if (typeof existing.uid === "number" && existing.uid > 0 && existing.uid < 1000000) {
         let imapAction = "move";
         if (
           targetFolder.specialUse === "\\Trash" ||
@@ -399,6 +399,7 @@ export async function PATCH(
     if (
       activeFolderPath &&
       typeof activeUid === "number" &&
+      activeUid > 0 &&
       activeUid < 1000000
     ) {
       if (body.isRead !== undefined) {

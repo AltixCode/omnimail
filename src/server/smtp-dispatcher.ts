@@ -1,7 +1,11 @@
 import nodemailer, { type SendMailOptions } from "nodemailer";
+import MailComposer from "nodemailer/lib/mail-composer";
 import prisma from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
-import eventBus from "./event-bus";
+import { logActivity } from "@/lib/activity-log";
+import { createImapClient, normalizePassword } from "./imap-client";
+import { classifySendError, type SendErrorInfo } from "./send-guard";
+import { storeSentCopy, type SentCopyResult } from "./sent-copy";
 
 export interface SendMailParams {
   accountId: string;
@@ -24,203 +28,182 @@ export interface SendMailParams {
     content: string;
     filename?: string;
   };
+  /** Groups every log row of this send; also the client's idempotency key. */
+  correlationId?: string;
+  /** Where the send came from, for the log ("composer", "quick-reply", "scheduled", "mobile", …). */
+  origin?: string;
 }
 
-export async function sendEmail(params: SendMailParams): Promise<{ success: boolean; messageId?: string; error?: string }> {
-  try {
-    const account = await prisma.mailAccount.findUnique({
-      where: { id: params.accountId },
-    });
-
-    if (!account) {
-      return { success: false, error: "Account not found" };
-    }
-
-    let password = decryptSecret(account.smtpPassEnc);
-    if (account.smtpHost.includes("gmail.com") && password) {
-      const clean = password.replace(/\s+/g, "");
-      if (clean.length === 16) {
-        password = clean;
-      }
-    }
-
-    const transporter = nodemailer.createTransport({
-      host: account.smtpHost,
-      port: account.smtpPort,
-      secure: account.smtpSecure,
-      auth: {
-        user: account.smtpUser,
-        pass: password,
-      },
-      tls: {
-        rejectUnauthorized: false, // allow self-signed / enterprise certs
-      },
-      connectionTimeout: 8000,
-      greetingTimeout: 8000,
-      socketTimeout: 15000,
-    });
-
-    const fromHeader = account.label
-      ? `"${account.label}" <${account.emailAddress}>`
-      : account.emailAddress;
-
-    const mailOptions: SendMailOptions = {
-      from: fromHeader,
-      to: params.to.join(", "),
-      cc: params.cc && params.cc.length > 0 ? params.cc.join(", ") : undefined,
-      bcc: params.bcc && params.bcc.length > 0 ? params.bcc.join(", ") : undefined,
-      subject: params.subject,
-      text: params.bodyText,
-      html: params.bodyHtml || (params.bodyText ? `<p>${params.bodyText.replace(/\n/g, "<br>")}</p>` : undefined),
-      inReplyTo: params.inReplyTo,
-      references: params.references,
-      icalEvent: params.icalEvent
-        ? {
-            filename: params.icalEvent.filename || "invite.ics",
-            method: params.icalEvent.method || "REQUEST",
-            content: params.icalEvent.content,
-          }
-        : undefined,
-      attachments: params.attachments?.map((att) => ({
-        filename: att.filename,
-        content: Buffer.from(att.content, "base64"),
-        contentType: att.contentType,
-      })),
+export type SendEmailResult =
+  | { success: true; messageId: string; sentCopy: SentCopyResult; correlationId: string; error?: undefined }
+  | {
+      success: false;
+      error: string;
+      retryable: boolean;
+      errorCode: SendErrorInfo["code"];
+      correlationId: string;
     };
 
-    const info = await transporter.sendMail(mailOptions);
+function domainOf(address: string): string {
+  const at = address.lastIndexOf("@");
+  const d = at >= 0 ? address.slice(at + 1).trim() : "";
+  return /^[a-z0-9.-]+$/i.test(d) ? d : "omnimail.local";
+}
 
-    // Save copy to local Sent folder
+export async function sendEmail(params: SendMailParams): Promise<SendEmailResult> {
+  const correlationId = params.correlationId || crypto.randomUUID();
+  const account = await prisma.mailAccount.findUnique({ where: { id: params.accountId } });
+  if (!account) {
+    return { success: false, error: "Account not found", retryable: false, errorCode: "config", correlationId };
+  }
+
+  const log = (action: string, status: "started" | "success" | "failure" | "info", message: string, details?: unknown) =>
+    logActivity({ userId: account.userId, accountId: account.id, category: "send", action, status, message, details, correlationId });
+
+  const recipients = {
+    to: params.to,
+    cc: params.cc ?? [],
+    bcc: params.bcc ?? [],
+  };
+  const summary = {
+    subject: params.subject,
+    to: recipients.to,
+    cc: recipients.cc,
+    bccCount: recipients.bcc.length,
+    attachments: params.attachments?.length ?? 0,
+    origin: params.origin ?? "unknown",
+  };
+
+  const password = normalizePassword(account.smtpHost, decryptSecret(account.smtpPassEnc));
+  if (!password) {
+    const error = "The stored SMTP password for this account is missing or could not be decrypted. Re-enter it in Settings.";
+    await log("smtp", "failure", error, summary);
+    return { success: false, error, retryable: false, errorCode: "config", correlationId };
+  }
+
+  const messageId = `<${crypto.randomUUID()}@${domainOf(account.emailAddress)}>`;
+  const date = new Date();
+  const fromHeader = account.label ? `"${account.label.replace(/"/g, "'")}" <${account.emailAddress}>` : account.emailAddress;
+
+  const mailOptions: SendMailOptions = {
+    from: fromHeader,
+    to: recipients.to.join(", "),
+    cc: recipients.cc.length > 0 ? recipients.cc.join(", ") : undefined,
+    bcc: recipients.bcc.length > 0 ? recipients.bcc.join(", ") : undefined,
+    subject: params.subject,
+    messageId,
+    date,
+    text: params.bodyText,
+    html: params.bodyHtml || (params.bodyText ? `<p>${params.bodyText.replace(/\n/g, "<br>")}</p>` : undefined),
+    inReplyTo: params.inReplyTo,
+    references: params.references,
+    icalEvent: params.icalEvent
+      ? {
+          filename: params.icalEvent.filename || "invite.ics",
+          method: params.icalEvent.method || "REQUEST",
+          content: params.icalEvent.content,
+        }
+      : undefined,
+    attachments: params.attachments?.map((att) => ({
+      filename: att.filename,
+      content: Buffer.from(att.content, "base64"),
+      contentType: att.contentType,
+    })),
+  };
+
+  await log("smtp", "started", `Sending "${params.subject}" via ${account.smtpHost}`, summary);
+
+  const transporter = nodemailer.createTransport({
+    host: account.smtpHost,
+    port: account.smtpPort,
+    secure: account.smtpSecure,
+    auth: { user: account.smtpUser, pass: password },
+    tls: { rejectUnauthorized: false }, // enterprise / self-signed certs
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 30000,
+  });
+
+  let info: { messageId?: string; accepted?: unknown[]; rejected?: unknown[]; response?: string };
+  try {
+    info = await transporter.sendMail(mailOptions);
+  } catch (err) {
+    const c = classifySendError(err);
+    await log("smtp", "failure", c.message, { ...summary, code: c.code, retryable: c.retryable });
+    return { success: false, error: c.message, retryable: c.retryable, errorCode: c.code, correlationId };
+  } finally {
+    transporter.close();
+  }
+
+  const rejected = (info.rejected ?? []).map(String);
+  await log("smtp", "success", `Accepted by ${account.smtpHost}`, {
+    messageId,
+    accepted: (info.accepted ?? []).map(String),
+    rejected,
+    response: info.response,
+  });
+  if (rejected.length > 0) {
+    await log("smtp", "info", `The server refused ${rejected.length} recipient(s): ${rejected.join(", ")}`, { rejected });
+  }
+
+  // The exact message that was sent, Bcc kept, for the Sent folder.
+  let raw: Buffer;
+  try {
+    const node = new MailComposer(mailOptions).compile();
+    (node as unknown as { keepBcc: boolean }).keepBcc = true;
+    raw = await node.build();
+  } catch (err) {
+    raw = Buffer.alloc(0);
+    await log("sent-copy-append", "failure", "Could not rebuild the message for the Sent folder", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  const sentCopy = await storeSentCopy({
+    account,
+    raw,
+    correlationId,
+    message: {
+      messageId,
+      to: recipients.to,
+      cc: recipients.cc,
+      bcc: recipients.bcc,
+      subject: params.subject,
+      bodyText: params.bodyText,
+      bodyHtml: params.bodyHtml,
+      date,
+      threadId: params.threadId || params.inReplyTo || null,
+      attachments: params.attachments,
+    },
+    appendToServer: raw.length > 0 ? (path, mime) => appendViaImap(account, path, mime, date) : undefined,
+  });
+
+  return { success: true, messageId, sentCopy, correlationId };
+}
+
+async function appendViaImap(
+  account: Parameters<typeof createImapClient>[0],
+  path: string,
+  raw: Buffer,
+  date: Date,
+): Promise<{ uid?: number } | false> {
+  const client = createImapClient(account, { connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 60000 });
+  await client.connect();
+  try {
     try {
-      let sentFolder = await prisma.folder.findFirst({
-        where: {
-          accountId: account.id,
-          OR: [{ specialUse: "\\Sent" }, { name: { contains: "Sent", mode: "insensitive" } }],
-        },
-      });
-
-      if (!sentFolder) {
-        sentFolder = await prisma.folder.create({
-          data: {
-            accountId: account.id,
-            name: "Sent",
-            path: "Sent",
-            specialUse: "\\Sent",
-          },
-        });
+      const res = await client.append(path, raw, ["\\Seen"], date);
+      return res ? { uid: res.uid } : false;
+    } catch (err) {
+      // The folder exists only locally so far; create it on the server once.
+      const e = err as { responseText?: string; message?: string };
+      if (/TRYCREATE|nonexistent|does not exist|not exist/i.test(String(e?.responseText || e?.message || err))) {
+        await client.mailboxCreate(path).catch(() => {});
+        const res = await client.append(path, raw, ["\\Seen"], date);
+        return res ? { uid: res.uid } : false;
       }
-
-      // Generate a synthetic UID for sent email
-      const lastMsg = await prisma.message.findFirst({
-        where: { folderId: sentFolder.id },
-        orderBy: { uid: "desc" },
-        select: { uid: true },
-      });
-      const nextUid = (lastMsg?.uid || 0) + 1;
-
-      const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
-      const snippet = (params.bodyText || params.subject || "").slice(0, 250);
-
-      const savedSent = await prisma.message.create({
-        data: {
-          accountId: account.id,
-          folderId: sentFolder.id,
-          uid: nextUid,
-          messageId: info.messageId,
-          threadId: params.threadId || params.inReplyTo || info.messageId,
-          fromAddress: account.emailAddress,
-          fromName: account.label || null,
-          toAddresses: JSON.stringify(params.to),
-          ccAddresses: params.cc ? JSON.stringify(params.cc) : null,
-          bccAddresses: params.bcc ? JSON.stringify(params.bcc) : null,
-          subject: params.subject,
-          date: new Date(),
-          snippet,
-          bodyText: params.bodyText || "",
-          bodyHtml: params.bodyHtml || "",
-          isRead: true,
-          isStarred: false,
-          hasAttachments,
-          attachments: hasAttachments
-            ? {
-                create: params.attachments!.map((att) => ({
-                  filename: att.filename,
-                  contentType: att.contentType,
-                  size: Math.round((att.content.length * 3) / 4),
-                  dataBase64: att.content, // Save full base64 so sent attachments can always be downloaded!
-                })),
-              }
-            : undefined,
-        },
-        include: {
-          account: {
-            select: {
-              label: true,
-              emailAddress: true,
-            },
-          },
-          folder: {
-            select: {
-              name: true,
-              specialUse: true,
-            },
-          },
-          attachments: {
-            select: {
-              id: true,
-              filename: true,
-              contentType: true,
-              size: true,
-            },
-          },
-        },
-      });
-
-      // Update sent folder counts
-      const totalCount = await prisma.message.count({ where: { folderId: sentFolder.id } });
-      await prisma.folder.update({
-        where: { id: sentFolder.id },
-        data: { totalCount },
-      });
-
-      eventBus.broadcast("new-message", {
-        accountId: account.id,
-        folderId: sentFolder.id,
-        isSent: true,
-        message: {
-          id: savedSent.id,
-          accountId: account.id,
-          folderId: sentFolder.id,
-          uid: savedSent.uid,
-          messageId: savedSent.messageId,
-          threadId: savedSent.threadId,
-          fromAddress: savedSent.fromAddress,
-          fromName: savedSent.fromName,
-          toAddresses: savedSent.toAddresses,
-          subject: savedSent.subject,
-          date: savedSent.date.toISOString(),
-          snippet: savedSent.snippet,
-          isRead: true,
-          isStarred: false,
-          hasAttachments: savedSent.hasAttachments,
-          account: {
-            label: account.label,
-            emailAddress: account.emailAddress,
-          },
-          folder: {
-            name: sentFolder.name,
-            specialUse: sentFolder.specialUse,
-          },
-          attachments: savedSent.attachments,
-        },
-      });
-    } catch (saveErr) {
-      console.error("Failed to save sent message to local Sent folder:", saveErr);
+      throw err;
     }
-
-    return { success: true, messageId: info.messageId };
-  } catch (err: any) {
-    console.error("Error sending email:", err);
-    return { success: false, error: err?.message || String(err) };
+  } finally {
+    await client.logout().catch(() => client.close());
   }
 }

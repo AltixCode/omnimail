@@ -17,6 +17,7 @@ export async function POST(
 
     return NextResponse.json(result);
   } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const retryable = Boolean(error?.retryable);
+    return NextResponse.json({ error: error.message, retryable }, { status: retryable ? 503 : 500 });
   }
 }

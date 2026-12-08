@@ -15,6 +15,8 @@ export interface StreamPayload {
     | "sync-status"
     | "folder-updated"
     | "calendar-updated"
+    | "scheduled-updated"
+    | "accounts-changed"
     | "heartbeat";
   data: any;
   timestamp: string;
@@ -27,6 +29,8 @@ interface UseLiveStreamOptions {
   onFolderUpdated?: (data: any) => void;
   onSyncStatus?: (data: any) => void;
   onCalendarUpdated?: (data: any) => void;
+  onScheduledUpdated?: (data: any) => void;
+  onAccountsChanged?: (data: any) => void;
   onNotificationClick?: (target: NotificationTarget) => void;
   enableSound?: boolean;
 }
@@ -227,6 +231,14 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
 
             case "calendar-updated":
               optionsRef.current.onCalendarUpdated?.(payload.data);
+              break;
+
+            case "scheduled-updated":
+              optionsRef.current.onScheduledUpdated?.(payload.data);
+              break;
+
+            case "accounts-changed":
+              optionsRef.current.onAccountsChanged?.(payload.data);
               break;
 
             default:

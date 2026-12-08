@@ -1,6 +1,16 @@
 import prisma from "@/lib/db";
 import { sendEmail } from "./smtp-dispatcher";
 import eventBus from "./event-bus";
+import { logActivity } from "@/lib/activity-log";
+
+/** Backoff for automatic retries of a scheduled send that failed temporarily. */
+export const SCHEDULED_RETRY_DELAYS_MIN = [1, 5, 15];
+
+async function priorScheduledFailures(userId: string, scheduledId: string): Promise<number> {
+  return prisma.activityLog.count({
+    where: { userId, correlationId: `sched-${scheduledId}`, category: "send", action: "smtp", status: "failure" },
+  });
+}
 
 export interface ScheduledEmailInput {
   userId: string;
@@ -163,6 +173,8 @@ export class ScheduledEmailWorker {
             references: scheduled.references || undefined,
             threadId: scheduled.threadId || undefined,
             attachments: attachments.length > 0 ? attachments : undefined,
+            correlationId: `sched-${scheduled.id}`,
+            origin: "scheduled",
           });
 
           if (result.success) {
@@ -181,6 +193,34 @@ export class ScheduledEmailWorker {
               id: scheduled.id,
               accountId: scheduled.accountId,
               subject: scheduled.subject,
+            });
+          } else if (
+            result.retryable &&
+            (await priorScheduledFailures(scheduled.userId, scheduled.id)) <= SCHEDULED_RETRY_DELAYS_MIN.length
+          ) {
+            // Temporary failure: put it back in the queue with backoff.
+            const failures = await priorScheduledFailures(scheduled.userId, scheduled.id);
+            const delayMin = SCHEDULED_RETRY_DELAYS_MIN[Math.min(failures - 1, SCHEDULED_RETRY_DELAYS_MIN.length - 1)];
+            const next = new Date(Date.now() + delayMin * 60_000);
+            await prisma.scheduledEmail.update({
+              where: { id: scheduled.id },
+              data: { status: "pending", scheduledAt: next, error: result.error },
+            });
+            await logActivity({
+              userId: scheduled.userId,
+              accountId: scheduled.accountId,
+              category: "scheduled",
+              action: "auto-retry",
+              status: "retry",
+              message: `Scheduled send failed temporarily; retrying in ${delayMin} min (attempt ${failures + 1})`,
+              details: { error: result.error },
+              correlationId: `sched-${scheduled.id}`,
+            });
+            eventBus.broadcast("scheduled-updated", {
+              action: "retrying",
+              id: scheduled.id,
+              accountId: scheduled.accountId,
+              error: result.error,
             });
           } else {
             console.error(`[ScheduledEmailWorker] Failed sending ${scheduled.id}:`, result.error);
@@ -207,6 +247,15 @@ export class ScheduledEmailWorker {
               status: "failed",
               error: sendErr?.message || String(sendErr),
             },
+          });
+          await logActivity({
+            userId: scheduled.userId,
+            accountId: scheduled.accountId,
+            category: "scheduled",
+            action: "send",
+            status: "failure",
+            message: `Scheduled send crashed: ${sendErr?.message || String(sendErr)}`,
+            correlationId: `sched-${scheduled.id}`,
           });
         }
       }
@@ -382,7 +431,8 @@ export class ScheduledEmailWorker {
       throw new Error("Scheduled email not found or unauthorized");
     }
 
-    if (scheduled.status !== "pending") {
+    // "failed" is allowed so the user can retry a send that gave up.
+    if (scheduled.status !== "pending" && scheduled.status !== "failed") {
       throw new Error(`Email is already ${scheduled.status}`);
     }
 
@@ -413,6 +463,8 @@ export class ScheduledEmailWorker {
       references: scheduled.references || undefined,
       threadId: scheduled.threadId || undefined,
       attachments: attachments.length > 0 ? attachments : undefined,
+      correlationId: `sched-${scheduled.id}`,
+      origin: "scheduled-send-now",
     });
 
     if (result.success) {
@@ -431,16 +483,20 @@ export class ScheduledEmailWorker {
         accountId: scheduled.accountId,
       });
 
-      return { success: true };
+      return { success: true, messageId: result.messageId, sentCopy: result.sentCopy };
     } else {
+      // A temporary failure stays queued (the worker retries it); a permanent
+      // one is marked failed and can still be retried from the Scheduled view.
       await prisma.scheduledEmail.update({
         where: { id: scheduled.id },
         data: {
-          status: "failed",
+          status: result.retryable ? "pending" : "failed",
           error: result.error,
         },
       });
-      throw new Error(result.error || "Failed to send email");
+      const err = new Error(result.error || "Failed to send email") as Error & { retryable?: boolean };
+      err.retryable = result.retryable;
+      throw err;
     }
   }
 
@@ -629,11 +685,7 @@ const globalForScheduled = globalThis as unknown as {
   scheduledEmailWorker: ScheduledEmailWorker | undefined;
 };
 
-export const scheduledEmailWorker =
-  globalForScheduled.scheduledEmailWorker ?? new ScheduledEmailWorker();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForScheduled.scheduledEmailWorker = scheduledEmailWorker;
-}
+// One worker per process in every environment (see event-bus.ts).
+export const scheduledEmailWorker = (globalForScheduled.scheduledEmailWorker ??= new ScheduledEmailWorker());
 
 export default scheduledEmailWorker;

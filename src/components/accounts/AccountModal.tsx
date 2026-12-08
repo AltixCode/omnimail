@@ -40,6 +40,9 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { playChime } from "@/hooks/useLiveStream";
+import { apiJson, postJson, runAction } from "@/lib/client-actions";
+import { toast } from "@/lib/toast";
+import { ActivityLogPanel } from "./ActivityLogPanel";
 import { getAllSupportedTimezones } from "@/lib/timezone";
 
 interface Account {
@@ -78,7 +81,7 @@ interface AccountModalProps {
   accounts: Account[];
   onClose: () => void;
   onRefresh: () => void;
-  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account";
+  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity";
   currentUser?: { id: string; email: string; name?: string | null } | null;
   onAccountDeleted?: () => void;
 }
@@ -92,7 +95,7 @@ export function AccountModal({
   onAccountDeleted,
 }: AccountModalProps) {
   const [activeTab, setActiveTab] = useState<
-    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account"
+    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity"
   >(initialTab);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState<string>("");
@@ -542,21 +545,36 @@ export function AccountModal({
     const cfg = accountSyncConfigs[accId];
     if (!cfg) return;
     setSavingSyncAccId(accId);
+    const acc = accounts.find((a) => a.id === accId);
+    const wasActive = acc?.syncActive ?? true;
     try {
-      const res = await fetch(`/api/accounts/${accId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cfg),
+      const ok = await runAction({
+        label: "Save sync settings",
+        accountId: accId,
+        success:
+          wasActive !== cfg.syncActive
+            ? cfg.syncActive
+              ? `Sync enabled for ${acc?.emailAddress ?? "account"}`
+              : `Sync disabled for ${acc?.emailAddress ?? "account"}`
+            : "Sync settings saved",
+        successDescription: () =>
+          wasActive && !cfg.syncActive
+            ? "No new mail, counts or notifications from it. Its stored mail stays available under the account."
+            : undefined,
+        run: () =>
+          apiJson(`/api/accounts/${accId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(cfg),
+          }),
       });
-      if (res.ok) {
+      if (ok !== undefined) {
         setSyncSavedMessage((prev) => ({ ...prev, [accId]: true }));
         setTimeout(() => {
           setSyncSavedMessage((prev) => ({ ...prev, [accId]: false }));
         }, 3000);
         onRefresh();
       }
-    } catch (err) {
-      console.error("Failed to save sync config:", err);
     } finally {
       setSavingSyncAccId(null);
     }
@@ -692,14 +710,26 @@ export function AccountModal({
   const handleManualSync = async (accId: string) => {
     setSyncingAccountId(accId);
     try {
-      await fetch("/api/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: accId }),
+      await runAction({
+        label: "Sync account",
+        loading: "Syncing…",
+        accountId: accId,
+        run: async () => {
+          const data = await postJson<{ results?: Array<{ mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
+            "/api/sync",
+            { accountId: accId },
+          );
+          const r = data.results?.[0];
+          if (!r) throw new Error("Sync is disabled for this account");
+          if (r.mail && r.mail.success === false) throw new Error(r.mail.error || "Sync failed");
+          return r;
+        },
+        success: (r) => {
+          const n = r.mail?.newCount ?? 0;
+          return n > 0 ? `Synced · ${n} new message${n === 1 ? "" : "s"}` : "Mail is up to date";
+        },
       });
       onRefresh();
-    } catch (e) {
-      console.error("Manual sync failed:", e);
     } finally {
       setSyncingAccountId(null);
     }
@@ -937,6 +967,7 @@ export function AccountModal({
         if (!res.ok) {
           throw new Error(data.error || "Failed to update account");
         }
+        toast.success("Account saved", { description: emailAddress });
       } else {
         // Create mode - POST
         const res = await fetch("/api/accounts", {
@@ -972,6 +1003,7 @@ export function AccountModal({
         if (!res.ok) {
           throw new Error(data.error || "Failed to add account");
         }
+        toast.success("Account added", { description: `${emailAddress} · first sync started` });
       }
 
       resetForm();
@@ -979,6 +1011,7 @@ export function AccountModal({
       setActiveTab("list");
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to save account");
+      toast.error("Could not save account", { description: err.message || "Failed to save account" });
     } finally {
       setIsSaving(false);
     }
@@ -989,12 +1022,12 @@ export function AccountModal({
       return;
     }
 
-    try {
-      await fetch(`/api/accounts/${id}`, { method: "DELETE" });
-      onRefresh();
-    } catch (err) {
-      console.error("Error deleting account:", err);
-    }
+    const ok = await runAction({
+      label: `Remove ${email}`,
+      success: `Removed ${email}`,
+      run: () => apiJson(`/api/accounts/${id}`, { method: "DELETE" }),
+    });
+    if (ok !== undefined) onRefresh();
   };
 
   const handleRequestPermission = async () => {
@@ -1193,6 +1226,20 @@ export function AccountModal({
           >
             <FileJson className="w-3.5 h-3.5" />
             <span>Export & Import</span>
+          </button>
+          <button
+            onClick={() => {
+              resetForm();
+              setActiveTab("activity");
+            }}
+            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === "activity"
+                ? "border-blue-600 text-blue-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Activity</span>
           </button>
           <button
             onClick={() => {
@@ -3245,6 +3292,10 @@ export function AccountModal({
                 </div>
               )}
             </div>
+          )}
+
+          {activeTab === "activity" && (
+            <ActivityLogPanel accounts={accounts.map((a) => ({ id: a.id, label: a.label, emailAddress: a.emailAddress }))} />
           )}
 
           {activeTab === "account" && (

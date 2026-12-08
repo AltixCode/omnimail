@@ -51,6 +51,8 @@ import {
   escapeHtml,
 } from "@/lib/email-quote";
 import { resolveReplyRecipients } from "@/lib/email-reply";
+import { sendWithFeedback } from "@/lib/send-client";
+import { apiJson, runAction } from "@/lib/client-actions";
 import {
   getComposerSessionKey,
   getCleanRecipients,
@@ -229,6 +231,9 @@ export function MailComposer({
   const [editorVersion, setEditorVersion] = useState<number>(0);
 
   const editorRef = useRef<any>(null);
+  // One idempotency key per message being composed: every retry of this send
+  // (automatic or the toast's Retry button) reuses it, so it can't go out twice.
+  const clientSendIdRef = useRef<string>(crypto.randomUUID());
 
   const sessionKey = getComposerSessionKey({
     mode,
@@ -1295,10 +1300,10 @@ export function MailComposer({
 
       const activeDraftId = draftCoordinatorRef.current.getDraftId() || draftId;
 
-      const res = await fetch("/api/messages/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      // Retries itself on temporary failures and reports the outcome in a
+      // toast; the composer stays open (content intact) until it succeeds.
+      const sent = await sendWithFeedback(
+        {
           accountId: selectedAccountId,
           to: finalTo,
           cc: finalCc.length > 0 ? finalCc : undefined,
@@ -1311,12 +1316,23 @@ export function MailComposer({
           threadId: replyToMessage?.threadId || replyToMessage?.messageId || undefined,
           attachments: attachments.length > 0 ? attachments : undefined,
           draftId: activeDraftId || undefined,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to send email");
+        },
+        {
+          clientSendId: clientSendIdRef.current,
+          // The toast's Retry got it out after this attempt gave up: finish
+          // exactly as a first-time success would.
+          onRetrySuccess: () => {
+            setErrorMsg(null);
+            draftCoordinatorRef.current.setDraftId(null);
+            setDraftId(null);
+            rememberUsedContacts([...finalTo, ...finalCc, ...finalBcc]);
+            onSent?.();
+            onClose();
+          },
+        },
+      );
+      if (!sent) {
+        throw new Error("Not sent. Your message is still here; use Retry in the notification or press Send again.");
       }
 
       draftCoordinatorRef.current.setDraftId(null);
@@ -1378,7 +1394,10 @@ export function MailComposer({
         const cleanId = scheduledEmail.id.startsWith("sched_")
           ? scheduledEmail.id.slice(6)
           : scheduledEmail.id;
-        const res = await fetch(`/api/messages/scheduled/${cleanId}`, {
+        const updated = await runAction({
+          label: "Update scheduled message",
+          success: "Scheduled message updated",
+          run: () => apiJson(`/api/messages/scheduled/${cleanId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1393,17 +1412,12 @@ export function MailComposer({
             timezone: targetTimezone,
             attachments: attachments.length > 0 ? attachments : [],
           }),
+          }),
         });
-
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Failed to update scheduled email");
-        }
+        if (updated === undefined) throw new Error("Not updated. Your changes are still here; try again.");
       } else {
-        const res = await fetch("/api/messages/send", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        const scheduled = await sendWithFeedback(
+          {
             accountId: selectedAccountId,
             to: finalTo,
             cc: finalCc.length > 0 ? finalCc : undefined,
@@ -1418,13 +1432,21 @@ export function MailComposer({
             scheduledAt: targetUtcDate.toISOString(),
             timezone: targetTimezone,
             draftId: activeDraftId || undefined,
-          }),
-        });
-
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Failed to schedule email");
-        }
+          },
+          {
+            scheduled: true,
+            clientSendId: clientSendIdRef.current,
+            onRetrySuccess: () => {
+              setErrorMsg(null);
+              draftCoordinatorRef.current.setDraftId(null);
+              setDraftId(null);
+              setIsScheduleModalOpen(false);
+              onSent?.();
+              onClose();
+            },
+          },
+        );
+        if (!scheduled) throw new Error("Not scheduled. Your message is still here; try again.");
       }
 
       draftCoordinatorRef.current.setDraftId(null);
@@ -1467,11 +1489,19 @@ export function MailComposer({
       const cleanId = scheduledEmail.id.startsWith("sched_")
         ? scheduledEmail.id.slice(6)
         : scheduledEmail.id;
-      const res = await fetch(`/api/messages/scheduled/${cleanId}/send-now`, {
-        method: "POST",
+      const ok = await runAction({
+        label: "Send now",
+        loading: "Sending…",
+        success: "Message sent",
+        successDescription: () => "Saved to Sent",
+        run: () => apiJson(`/api/messages/scheduled/${cleanId}/send-now`, { method: "POST" }),
+        onRetrySuccess: () => {
+          setErrorMsg(null);
+          onSent?.();
+          onClose();
+        },
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to send email now");
+      if (ok === undefined) throw new Error("Not sent yet. Use Retry in the notification.");
       onSent?.();
       onClose();
     } catch (err: any) {
@@ -1490,11 +1520,12 @@ export function MailComposer({
       const cleanId = scheduledEmail.id.startsWith("sched_")
         ? scheduledEmail.id.slice(6)
         : scheduledEmail.id;
-      const res = await fetch(`/api/messages/scheduled/${cleanId}`, {
-        method: "DELETE",
+      const ok = await runAction({
+        label: "Cancel scheduled send",
+        success: "Scheduled send cancelled",
+        run: () => apiJson(`/api/messages/scheduled/${cleanId}`, { method: "DELETE" }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to cancel scheduled email");
+      if (ok === undefined) throw new Error("Could not cancel it. Try again.");
       onSent?.();
       onClose();
     } catch (err: any) {

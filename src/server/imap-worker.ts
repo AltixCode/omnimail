@@ -1,10 +1,12 @@
 import { ImapFlow } from "imapflow";
 import { simpleParser, ParsedMail } from "mailparser";
 import prisma from "@/lib/db";
-import { decryptSecret } from "@/lib/crypto";
+import { createImapClient, type ImapAccountConfig } from "./imap-client";
 import { sendPushNotificationToUser } from "@/lib/push-notifications";
 import { isKnownMessageIdentity } from "@/lib/message-deduplication";
+import { logActivity } from "@/lib/activity-log";
 import eventBus from "./event-bus";
+import { adoptSentPlaceholder, dedupeSide, planExpungedMessages } from "./sent-copy";
 
 interface ActiveWorker {
   client: ImapFlow;
@@ -17,46 +19,34 @@ interface ActiveWorker {
 class ImapWorkerPool {
   private workers: Map<string, ActiveWorker> = new Map();
   private syncingAccounts: Set<string> = new Set();
+  private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
 
-  private createClient(account: {
-    id: string;
-    imapHost: string;
-    imapPort: number;
-    imapSecure: boolean;
-    imapUser: string;
-    imapPassEnc: string;
-  }): ImapFlow {
-    let password = decryptSecret(account.imapPassEnc);
-    if (account.imapHost.includes("gmail.com") && password) {
-      const clean = password.replace(/\s+/g, "");
-      if (clean.length === 16) {
-        password = clean;
-      }
-    }
-    const client = new ImapFlow({
-      host: account.imapHost,
-      port: account.imapPort,
-      secure: account.imapSecure,
-      auth: {
-        user: account.imapUser,
-        pass: password,
-      },
-      logger: false,
-      emitLogs: false,
-      clientInfo: {
-        name: "OmniMail",
-        version: "1.0.0",
-      },
+  /** True while sync is enabled for the account; read fresh from the database. */
+  private async isSyncEnabled(accountId: string): Promise<boolean> {
+    const acc = await prisma.mailAccount.findUnique({
+      where: { id: accountId },
+      select: { syncActive: true },
     });
+    return Boolean(acc?.syncActive);
+  }
 
-    client.on("error", (err: any) => {
-      console.warn(
-        `[IMAP client error: ${account.imapUser}]`,
-        err?.message || err,
-      );
-    });
+  scheduleReconnect(accountId: string, delayMs: number) {
+    const pending = this.reconnectTimers.get(accountId);
+    if (pending) clearTimeout(pending);
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(accountId);
+      this.startIdle(accountId).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.reconnectTimers.set(accountId, timer);
+  }
 
-    return client;
+  hasPendingReconnect(accountId: string): boolean {
+    return this.reconnectTimers.has(accountId);
+  }
+
+  private createClient(account: ImapAccountConfig): ImapFlow {
+    return createImapClient(account);
   }
 
   /**
@@ -79,6 +69,7 @@ class ImapWorkerPool {
 
       if (!account || !account.syncActive) {
         this.syncingAccounts.delete(accountId);
+        eventBus.broadcast("sync-status", { accountId, status: "idle" });
         return {
           success: false,
           newCount: 0,
@@ -128,6 +119,7 @@ class ImapWorkerPool {
 
       // 2. Sync INBOX and other key folders
       let totalNewMessages = 0;
+      const folderErrors: string[] = [];
 
       // Prioritize INBOX, then other special-use folders, then plain labels last.
       // This matters for providers like Gmail where the same message can appear
@@ -158,9 +150,17 @@ class ImapWorkerPool {
         return rankA - rankB;
       });
 
+      let disabledMidSync = false;
       for (const mbox of sortedMailboxes) {
         // Skip selectable=false
         if (mbox.flags && mbox.flags.has("\\Noselect")) continue;
+
+        // The user may disable the account while a long sync is running; stop
+        // storing (and notifying about) its mail at once rather than at the end.
+        if (!(await this.isSyncEnabled(account.id))) {
+          disabledMidSync = true;
+          break;
+        }
 
         const folderId = folderMap.get(mbox.path);
         if (!folderId) continue;
@@ -257,9 +257,11 @@ class ImapWorkerPool {
               }
             }
 
-            // 2. Remove any messages expunged / deleted in another email client
-            if (remoteUids.length > 0) {
-              const expunged = existing.filter((m) => !remoteUidSet.has(m.uid));
+            // 2. Remove any messages expunged / deleted in another email client.
+            // Local Sent placeholders (uid <= 0) are never deleted here: the
+            // server has not reported them yet, which is not the same as gone.
+            {
+              const expunged = planExpungedMessages(existing, remoteUidSet);
               if (expunged.length > 0) {
                 for (const exp of expunged) {
                   try {
@@ -328,12 +330,20 @@ class ImapWorkerPool {
                       : []),
                   ],
                 },
-                select: { gmailMessageId: true, messageId: true },
+                select: {
+                  gmailMessageId: true,
+                  messageId: true,
+                  folder: { select: { specialUse: true } },
+                },
               });
+              const side = dedupeSide(specialUse);
               for (const m of alreadyStored) {
                 if (m.gmailMessageId)
                   knownGmailMessageIds.add(m.gmailMessageId);
-                if (m.messageId) knownRfcMessageIds.add(m.messageId);
+                // Only a copy on the same side (sent vs received) counts.
+                if (m.messageId && dedupeSide(m.folder?.specialUse) === side) {
+                  knownRfcMessageIds.add(m.messageId);
+                }
               }
             }
 
@@ -344,6 +354,16 @@ class ImapWorkerPool {
                 try {
                   const gmailMessageId = emailIdByUid.get(uid) || null;
                   const rfcMessageId = messageIdByUid.get(uid) || null;
+                  // A message we sent and stored before the server reported it:
+                  // take the server's UID instead of downloading a second copy.
+                  if (
+                    specialUse === "\\Sent" &&
+                    (await adoptSentPlaceholder({ folderId, uid, rfcMessageId, gmailMessageId }))
+                  ) {
+                    if (gmailMessageId) knownGmailMessageIds.add(gmailMessageId);
+                    if (rfcMessageId) knownRfcMessageIds.add(rfcMessageId);
+                    continue;
+                  }
                   if (isKnownMessageIdentity(
                     gmailMessageId,
                     rfcMessageId,
@@ -498,7 +518,7 @@ class ImapWorkerPool {
                     },
                   });
 
-                  if (!isBackfill) {
+                  if (!isBackfill && (await this.isSyncEnabled(account.id))) {
                     sendPushNotificationToUser(account.userId, {
                       title:
                         newMessage.fromName ||
@@ -533,6 +553,7 @@ class ImapWorkerPool {
             });
 
             eventBus.broadcast("folder-updated", {
+              accountId: account.id,
               folderId,
               unreadCount,
               totalCount,
@@ -540,12 +561,27 @@ class ImapWorkerPool {
           } finally {
             lock.release();
           }
-        } catch (folderErr) {
+        } catch (folderErr: any) {
           console.error(`Error syncing folder ${mbox.path}:`, folderErr);
+          folderErrors.push(`${mbox.path}: ${folderErr?.message || String(folderErr)}`);
         }
       }
 
       await client.logout();
+
+      if (disabledMidSync) {
+        await logActivity({
+          userId: account.userId,
+          accountId,
+          category: "sync",
+          action: "imap-sync",
+          status: "info",
+          message: "Sync stopped: the account was disabled while it ran",
+          details: { newMessages: totalNewMessages },
+        });
+        eventBus.broadcast("sync-status", { accountId, status: "idle", newCount: totalNewMessages });
+        return { success: true, newCount: totalNewMessages };
+      }
 
       await prisma.mailAccount.update({
         where: { id: accountId },
@@ -555,6 +591,23 @@ class ImapWorkerPool {
           lastError: null,
         },
       });
+
+      if (totalNewMessages > 0 || folderErrors.length > 0 || account.syncStatus === "error") {
+        await logActivity({
+          userId: account.userId,
+          accountId,
+          category: "sync",
+          action: "imap-sync",
+          status: folderErrors.length > 0 ? "failure" : "success",
+          message:
+            folderErrors.length > 0
+              ? `Synced with ${folderErrors.length} folder error(s); ${totalNewMessages} new message(s)`
+              : account.syncStatus === "error"
+                ? `Sync recovered; ${totalNewMessages} new message(s)`
+                : `${totalNewMessages} new message(s)`,
+          details: folderErrors.length > 0 ? { folderErrors: folderErrors.slice(0, 10) } : undefined,
+        });
+      }
 
       eventBus.broadcast("sync-status", {
         accountId,
@@ -581,6 +634,22 @@ class ImapWorkerPool {
         } catch {}
       }
       console.error(`Sync failed for account ${accountId}:`, errorMsg);
+
+      const owner = await prisma.mailAccount
+        .findUnique({ where: { id: accountId }, select: { userId: true, syncStatus: true, lastError: true } })
+        .catch(() => null);
+      // Log the first failure and every change of error; a dead account
+      // retrying every few minutes would otherwise fill the log with copies.
+      if (owner && (owner.syncStatus !== "error" || owner.lastError !== errorMsg)) {
+        await logActivity({
+          userId: owner.userId,
+          accountId,
+          category: "sync",
+          action: "imap-sync",
+          status: "failure",
+          message: `Sync failed: ${errorMsg}`,
+        });
+      }
 
       await prisma.mailAccount.update({
         where: { id: accountId },
@@ -677,6 +746,10 @@ class ImapWorkerPool {
       // Listen for exists (new emails in real-time)
       client.on("exists", async (data) => {
         try {
+          if (!(await this.isSyncEnabled(accountId))) {
+            await this.stopAccount(accountId);
+            return;
+          }
           // Trigger targeted sync for INBOX
           await this.syncAccount(accountId);
         } catch (exErr) {
@@ -725,6 +798,7 @@ class ImapWorkerPool {
                 data: { unreadCount },
               });
               eventBus.broadcast("folder-updated", {
+                accountId,
                 folderId: inboxFolder.id,
                 unreadCount,
               });
@@ -769,6 +843,7 @@ class ImapWorkerPool {
                 data: { unreadCount, totalCount },
               });
               eventBus.broadcast("folder-updated", {
+                accountId,
                 folderId: inboxFolder.id,
                 unreadCount,
                 totalCount,
@@ -822,16 +897,21 @@ class ImapWorkerPool {
         existing.client.close();
       } catch {}
       this.workers.delete(accountId);
+      // stopAccount() aborts the worker on purpose; do not resurrect it.
+      if (existing.abortController.signal.aborted) return;
     }
 
     // Back off for 5 minutes on authentication error, 30s on transient disconnect
     const delay = isAuthError ? 300000 : 30000;
-    setTimeout(() => {
-      this.startIdle(accountId).catch(() => {});
-    }, delay);
+    this.scheduleReconnect(accountId, delay);
   }
 
   async stopAccount(accountId: string) {
+    const pending = this.reconnectTimers.get(accountId);
+    if (pending) {
+      clearTimeout(pending);
+      this.reconnectTimers.delete(accountId);
+    }
     const worker = this.workers.get(accountId);
     if (worker) {
       worker.isIdling = false;
@@ -916,7 +996,7 @@ class ImapWorkerPool {
               const lock = await client.getMailboxLock(item.folderPath);
               try {
                 // Filter out any fake/client-only UIDs (>= 1000000)
-                const realUids = uids.filter((u) => u < 1000000);
+                const realUids = uids.filter((u) => u > 0 && u < 1000000);
 
                 if (realUids.length > 0) {
                   switch (item.action) {
@@ -980,6 +1060,18 @@ class ImapWorkerPool {
                   where: { id: item.id },
                   data: { status: "completed" },
                 });
+                if (realUids.length > 0) {
+                  await logActivity({
+                    userId: account.userId,
+                    accountId,
+                    category: "action",
+                    action: item.action,
+                    status: "success",
+                    message: `${describeAction(item.action)} ${realUids.length} message(s) on the server`,
+                    details: { folder: item.folderPath, target: item.targetPath, uids: realUids.slice(0, 20) },
+                    correlationId: item.id,
+                  });
+                }
               } finally {
                 lock.release();
               }
@@ -997,13 +1089,35 @@ class ImapWorkerPool {
                   error: actionErr?.message || String(actionErr),
                 },
               });
+              await logActivity({
+                userId: account.userId,
+                accountId,
+                category: "action",
+                action: item.action,
+                status: retries >= 3 ? "failure" : "retry",
+                message:
+                  retries >= 3
+                    ? `${describeAction(item.action)} failed on the server after ${retries} attempts: ${actionErr?.message || actionErr}`
+                    : `${describeAction(item.action)} failed on the server; will retry (attempt ${retries} of 3)`,
+                details: { folder: item.folderPath, target: item.targetPath, error: actionErr?.message || String(actionErr) },
+                correlationId: item.id,
+              });
             }
           }
-        } catch (connErr) {
+        } catch (connErr: any) {
           console.warn(
             `[IMAP Action Queue connection failed for ${account.emailAddress}]:`,
             connErr,
           );
+          await logActivity({
+            userId: account.userId,
+            accountId,
+            category: "action",
+            action: "imap-connect",
+            status: "retry",
+            message: `Could not connect to apply ${items.length} pending change(s); they stay queued`,
+            details: { error: connErr?.message || String(connErr) },
+          });
         } finally {
           try {
             await client.logout();
@@ -1034,7 +1148,7 @@ class ImapWorkerPool {
       params.action === "inbox" ||
       params.action === "move"
     ) {
-      const realUids = params.uids.filter((u) => u < 1000000);
+      const realUids = params.uids.filter((u) => u > 0 && u < 1000000);
       if (realUids.length > 0) {
         await prisma.tombstone
           .createMany({
@@ -1070,15 +1184,29 @@ class ImapWorkerPool {
   }
 }
 
+function describeAction(action: string): string {
+  const map: Record<string, string> = {
+    delete: "Delete",
+    trash: "Move to Trash",
+    archive: "Archive",
+    inbox: "Move to Inbox",
+    spam: "Move to Spam",
+    move: "Move",
+    "mark-read": "Mark read",
+    "mark-unread": "Mark unread",
+    star: "Star",
+    unstar: "Unstar",
+  };
+  return map[action] ?? action;
+}
+
 const globalForImap = globalThis as unknown as {
   imapWorkerPool: ImapWorkerPool | undefined;
 };
 
-export const imapWorkerPool =
-  globalForImap.imapWorkerPool ?? new ImapWorkerPool();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForImap.imapWorkerPool = imapWorkerPool;
-}
+// One pool per process in every environment. In production this used to be a
+// fresh instance per bundle, so a route calling stopAccount() (disabling an
+// account) could miss the instance that actually held the IDLE connection.
+export const imapWorkerPool = (globalForImap.imapWorkerPool ??= new ImapWorkerPool());
 
 export default imapWorkerPool;

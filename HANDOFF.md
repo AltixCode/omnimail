@@ -198,7 +198,7 @@ Before 2026-11-16, `getOrCreateDefaultUser()` fell back to **the first user in t
 - `getOrCreateDefaultUser()` now throws `UnauthenticatedError` and never picks a user.
 - Session-token signing moved verbatim to `src/lib/session-token.ts`, so the proxy can import it without Prisma. `auth.ts` re-exports it, and password login behaves exactly as before.
 
-Still open (not fixed here): `/api/events` (SSE) now needs a session. But `eventBus.broadcast` still sends every user's events (new-message from/subject included) to **every** connected client. Filter by the subscriber's account ids before more users join. `/api/proxy/image` is an unauthenticated open image proxy (it blocks private IPs). The web UI fires its data fetches before `/api/auth/me` resolves, which now just shows 401s in the console.
+Fixed 2026-12-08 (see §10): `/api/events` filters every event to the subscriber's own accounts. Still open: `/api/proxy/image` is an unauthenticated open image proxy (it blocks private IPs). The web UI fires its data fetches before `/api/auth/me` resolves, which now just shows 401s in the console.
 
 ### AltixAuth
 - Login: `GET /api/auth/oidc/login?returnTo=/path` → Authentik. Callback (register as redirect URI): **`https://webmail.altixcode.com/api/auth/oidc/callback`**.
@@ -245,7 +245,7 @@ Run, not assumed. Deployed one build at a time on the shared box (disk and in-pr
 - Live: anonymous `/api/accounts` 401; health 200; server booted with the fail-closed key check.
 - Stored credentials: every value (11 accounts: 11 IMAP, 11 SMTP, 9 CalDAV, 2 empty) opens with `APP_ENCRYPTION_KEYS_PREVIOUS` inside the running container (counts only, nothing printed). Until now every stored mail credential was protected only by a key that was public in this repository. New writes use `APP_ENCRYPTION_KEY` (unit-tested; no live write observed). Re-sealed and previous key dropped on 2026-11-17 (see below).
 - AltixAuth provider 29; `/api/auth/oidc/login` redirects to Authentik with S256 and the registered callback; login UNKNOWN. Analytics website 8cfb37c0 served. ErrorTrack 529; CrashPatch forwarding on (529 → 52), triage off.
-- Owner actions: rotate the DB password (in git history); fix `/api/events` broadcasting every user's new-mail events; decide on email linking for unverified registrations.
+- Owner actions: rotate the DB password (in git history); ~~fix `/api/events` broadcasting every user's new-mail events~~ (fixed 2026-12-08, §10); decide on email linking for unverified registrations.
 
 ### At-rest re-seal (2026-11-17)
 
@@ -256,3 +256,27 @@ Done and verified live; nothing below is assumed.
 - Live IMAP sync after the restart: all 10 sync-active accounts set `lastSyncAt` after the restart, with no `syncStatus=error` and no `lastError`. The container log has 0 decrypt or IMAP auth failures. The 11th account has sync turned off.
 - The old public key opens nothing that is stored now. It is still in git history; that no longer matters for stored data.
 
+
+## 10. Sent folder, toasts, activity log, disabled accounts (2026-12-08)
+
+### Root causes found
+1. **Sent copy vanished.** `sendEmail` stored the Sent row under a made-up UID (`lastUid + 1`) and never put the message on the server. The next IMAP sync of Sent saw a UID the server did not list and deleted the row as "expunged elsewhere". On Gmail the server's own copy was then skipped as a Message-ID duplicate of that row, so the message disappeared from both. Confirmed against the QA Purelymail mailbox: its server Sent folder had zero OmniMail sends before the fix.
+2. **"Mail from disabled accounts".** `eventBus.broadcast` delivered every user's SSE events to every connected client, so a mailbox enabled under any other OmniMail user (or under the same address in another account) still produced new-mail notifications. Also: unified views/counts included disabled accounts, a sync in flight finished after the account was disabled, and the worker-pool/event-bus singletons were only pinned to `globalThis` outside production, so `stopAccount` could miss the IDLE worker started by another bundle copy. Untracked reconnect timers could also restart a stopped account.
+3. **Silent failures.** Web handlers ignored `res.ok`, used `alert()`, and nothing recorded what happened.
+4. **Self-addressed mail hidden.** Message-ID dedupe across folders hid the Inbox copy of a message you sent to yourself behind the Sent copy (non-Gmail servers keep both). Dedupe is now per side (sent vs received) via `dedupeSide()`; Gmail's X-GM-MSGID dedupe is unchanged.
+
+### What changed
+- `src/server/sent-copy.ts`: non-Gmail/M365 sends APPEND the exact MIME (Bcc kept) to the server Sent folder with retries (TRYCREATE → create folder once); the row takes the server UID (UIDPLUS) or a **negative** placeholder UID. Sync never expunges placeholders, adopts the server UID by Message-ID when the copy appears, and an empty server listing deletes nothing. Gmail/Office 365 file their own copy (not appended).
+- Idempotent send: `clientSendId` (or `Idempotency-Key`) is the correlation id; `send-guard.ts` blocks a concurrent duplicate (409, retryable) and returns `duplicate: true` for a key that already reached SMTP success. Responses: 503 + `retryable: true` for temporary failures, 422 for permanent (auth/rejected/config).
+- `ActivityLog` table + `src/lib/activity-log.ts` (30-day retention, secrets and bodies redacted, also printed as JSON lines to stdout). Categories: send (each step: smtp started/success/failure, sent-copy-append, sent-copy-store), sync, action, account, scheduled, client. API `GET /api/logs` (filters category/status/accountId/correlationId, cursor) and `POST /api/logs` (client-side failures). UI: Settings → Activity tab, "All steps" shows one send's whole trail.
+- Toasts: `src/lib/toast.ts` + `Toaster` (top-layer popover). Every action goes through `runAction`: automatic retry with backoff (1.5s/4s/9s) for retryable failures, success toast, or error toast with **Retry** (failures are reported to `/api/logs`). Retry reuses the same send id; when it succeeds later the composer closes (`onRetrySuccess`).
+- Scheduled sends retry temporary failures at +1/+5/+15 min before marking failed; the UI shows sent/retrying/failed toasts.
+- `src/server/event-scope.ts`: SSE gate per subscriber; events must resolve to one of the user's accounts (unknown → dropped), new-mail only from enabled accounts; scope reloads on `accounts-changed`.
+- `src/lib/account-scope.ts`: unified views and counts only include enabled accounts; an explicitly opened folder or account still shows.
+
+### Verified (localhost against the real QA Purelymail mailbox, 2026-12-08)
+- Send from the composer: toast "Message sent · Saved to Sent on your mail server"; IMAP shows the server Sent copy with the same Message-ID as the DB row (server UID); after a full re-sync the message is still in Sent.
+- Disable account: toast, unified count drops; second user's sends produced zero SSE events for user A (recorded with an EventSource probe).
+- Failure path: SMTP pointed at a closed port → automatic retries, then error toast with Retry, composer kept with text; SMTP restored → Retry delivered it under the same correlation id, composer closed, success toast. Activity log shows every step.
+- `pnpm test`: 168 pass, 6 fail (the AI proxy/translator tests need a live key; they failed before this change). `tsc` clean, `pnpm build` clean.
+- UNKNOWN: Gmail/Office 365 adoption of the provider-filed Sent copy against a real Gmail account (unit-tested only); scheduled auto-retry timing against a live outage.

@@ -280,3 +280,17 @@ Done and verified live; nothing below is assumed.
 - Failure path: SMTP pointed at a closed port → automatic retries, then error toast with Retry, composer kept with text; SMTP restored → Retry delivered it under the same correlation id, composer closed, success toast. Activity log shows every step.
 - `pnpm test`: 168 pass, 6 fail (the AI proxy/translator tests need a live key; they failed before this change). `tsc` clean, `pnpm build` clean.
 - UNKNOWN: Gmail/Office 365 adoption of the provider-filed Sent copy against a real Gmail account (unit-tested only); scheduled auto-retry timing against a live outage.
+
+## Update (2026-12-09): demo account visible without dialling a fake server
+
+Hiding sync-disabled accounts left the store-review demo account
+(`demo-mobile-shots@altixcode.com`, mail account `demo-shots-account` on
+`imap.example.com`) with an empty inbox. `src/lib/offline-demo-host.ts` now
+marks RFC 2606 hosts (example.com/.net/.org, `.example`, `.invalid`) as
+offline: `syncAccount` succeeds without connecting, `startIdle` does nothing,
+queued actions complete locally. The seed sets `syncActive: true`, also on
+re-run. `ed38373`, deployed (Coolify deployment `7hwjzoigvgmz6obytd5c8rp5`),
+seed re-run in the container: row is `syncActive = true` with 6 messages, and
+the container logged no `example.com` lines afterwards. `.test` is not
+offline (local test servers use it). Sending from the demo account still
+tries `smtp.example.com` and fails visibly.

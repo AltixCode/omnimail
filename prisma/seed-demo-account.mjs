@@ -36,7 +36,7 @@ async function main() {
 
   const account = await prisma.mailAccount.upsert({
     where: { id: "demo-shots-account" },
-    update: {},
+    update: { syncActive: true },
     create: {
       id: "demo-shots-account",
       userId: user.id,
@@ -52,7 +52,9 @@ async function main() {
       smtpSecure: true,
       smtpUser: "jordan.rivera@example.com",
       smtpPassEnc: encrypt("demo-screenshot-password"),
-      syncActive: false,
+      // On example.com, so the IMAP worker treats it as offline (see
+      // src/lib/offline-demo-host.ts): visible in the inbox, never dialled.
+      syncActive: true,
       syncStatus: "idle",
       lastSyncAt: new Date(),
     },

@@ -1,4 +1,5 @@
 import { ImapFlow } from "imapflow";
+import { isOfflineDemoHost } from "@/lib/offline-demo-host";
 import { simpleParser, ParsedMail } from "mailparser";
 import prisma from "@/lib/db";
 import { createImapClient, type ImapAccountConfig } from "./imap-client";
@@ -75,6 +76,14 @@ class ImapWorkerPool {
           newCount: 0,
           error: "Account not found or sync disabled",
         };
+      }
+
+      // Seeded demo accounts live on reserved example domains: show their
+      // stored mail, never dial a server that cannot exist.
+      if (isOfflineDemoHost(account.imapHost)) {
+        this.syncingAccounts.delete(accountId);
+        eventBus.broadcast("sync-status", { accountId, status: "idle" });
+        return { success: true, newCount: 0 };
       }
 
       // 0. Process any pending actions (moves, deletes, flags) first
@@ -685,6 +694,7 @@ class ImapWorkerPool {
       });
 
       if (!account || !account.syncActive) return;
+      if (isOfflineDemoHost(account.imapHost)) return;
 
       const client = this.createClient(account);
       const abortController = new AbortController();
@@ -966,6 +976,15 @@ class ImapWorkerPool {
           where: { id: accountId },
         });
         if (!account) continue;
+
+        // No server behind a demo account: the local change already happened.
+        if (isOfflineDemoHost(account.imapHost)) {
+          await prisma.syncActionQueue.updateMany({
+            where: { id: { in: items.map((item) => item.id) } },
+            data: { status: "completed" },
+          });
+          continue;
+        }
 
         const client = this.createClient(account);
         try {

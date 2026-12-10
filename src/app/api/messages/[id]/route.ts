@@ -12,6 +12,15 @@ import { deduplicateThreadMessages } from "@/lib/message-deduplication";
 
 export const dynamic = "force-dynamic";
 
+const MAX_THREAD_MESSAGES = 50;
+const ATTACHMENT_META = {
+  id: true,
+  filename: true,
+  contentType: true,
+  size: true,
+  contentId: true,
+} as const;
+
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
@@ -53,16 +62,7 @@ export async function GET(
             specialUse: true,
           },
         },
-        attachments: {
-          select: {
-            id: true,
-            filename: true,
-            contentType: true,
-            size: true,
-            contentId: true,
-            dataBase64: true,
-          },
-        },
+        attachments: { select: ATTACHMENT_META },
       },
     });
 
@@ -80,16 +80,17 @@ export async function GET(
       threadConditions.push({ threadId: message.messageId });
     }
 
+    // Without thread headers, only the same subject (with or without reply
+    // prefixes) belongs together; "contains" joined every "Invoice …" mail.
     const cleanSubject = (message.subject || "")
-      .replace(/^(re|fwd|fw):\s*/gi, "")
+      .replace(/^((re|fwd|fw):\s*)+/i, "")
       .trim();
     if (threadConditions.length === 0 && cleanSubject.length > 2) {
       threadConditions.push({
         accountId: message.accountId,
-        subject: {
-          contains: cleanSubject,
-          mode: "insensitive",
-        },
+        OR: ["", "Re: ", "Fwd: ", "Fw: "].map((prefix) => ({
+          subject: { equals: `${prefix}${cleanSubject}`, mode: "insensitive" as const },
+        })),
       });
     }
 
@@ -117,19 +118,12 @@ export async function GET(
               specialUse: true,
             },
           },
-          attachments: {
-            select: {
-              id: true,
-              filename: true,
-              contentType: true,
-              size: true,
-              contentId: true,
-              dataBase64: true,
-            },
-          },
+          attachments: { select: ATTACHMENT_META },
         },
-        orderBy: { date: "asc" },
+        orderBy: { date: "desc" },
+        take: MAX_THREAD_MESSAGES,
       });
+      found.reverse();
 
       if (found.length > 0) {
         const map = new Map<string, typeof message>();
@@ -144,12 +138,49 @@ export async function GET(
       }
     }
 
+    // Attachment bytes stay in the database: clients download by id. The two
+    // exceptions are invites (parsed here) and drafts (re-attached on edit).
+    const ids = [message.id, ...threadMessages.map((m) => m.id)];
+    const calendarData = await prisma.attachment.findMany({
+      where: {
+        messageId: { in: ids },
+        OR: [
+          { contentType: { contains: "calendar", mode: "insensitive" } },
+          { filename: { endsWith: ".ics", mode: "insensitive" } },
+        ],
+      },
+      select: { id: true, dataBase64: true },
+    });
+    const calendarBytes = new Map(calendarData.map((a) => [a.id, a.dataBase64]));
+
+    const isDraft =
+      message.folder?.specialUse === "\\Drafts" ||
+      /draft/i.test(message.folder?.name ?? "") ||
+      message.flags.includes("\\Draft");
+    const draftBytes = isDraft
+      ? new Map(
+          (
+            await prisma.attachment.findMany({
+              where: { messageId: message.id },
+              select: { id: true, dataBase64: true },
+            })
+          ).map((a) => [a.id, a.dataBase64]),
+        )
+      : null;
+
     // Enrich messages with calendar invite details and RSVP status
-    const enrichMessageWithInvite = async (m: any) => {
+    const enrichMessageWithInvite = async (source: typeof message) => {
       const invite = parseCalendarInviteFromAttachments(
-        m.attachments || [],
-        m.bodyText,
+        source.attachments.map((a) => ({ ...a, dataBase64: calendarBytes.get(a.id) })),
+        source.bodyText,
       );
+      const m =
+        draftBytes && source.id === message.id
+          ? {
+              ...source,
+              attachments: source.attachments.map((a) => ({ ...a, dataBase64: draftBytes.get(a.id) })),
+            }
+          : source;
       if (!invite) {
         return {
           ...m,

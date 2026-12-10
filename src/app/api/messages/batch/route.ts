@@ -39,6 +39,7 @@ export async function POST(req: NextRequest) {
 
     // "Mark all read" and "Empty trash/spam" name a view instead of ids.
     const { view, accountId } = body as { view?: string; accountId?: string };
+    const wholeView = !messageIds && Boolean(view);
     if (!messageIds && view) {
       const allowed =
         (action === "mark-read" && ["inbox", "archive", "spam", "trash", "all"].includes(view)) ||
@@ -56,6 +57,13 @@ export async function POST(req: NextRequest) {
       });
       if (matches.length === 0) return NextResponse.json({ success: true, count: 0 });
       messageIds = matches.map((m) => m.id);
+    }
+
+    // Removing mail for good has to be asked for. Installed mobile apps send
+    // "delete" for a swipe and mean "move to Trash"; the Trash case below still
+    // purges messages that are already there.
+    if (action === "delete" && !wholeView && (body as { permanent?: boolean }).permanent !== true) {
+      action = "trash";
     }
 
     const until = action === "snooze" ? new Date((body as { until?: string }).until ?? "") : null;

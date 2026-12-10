@@ -2205,7 +2205,13 @@ export default function OmniMailApp() {
         label: labels[action][0],
         success: labels[action][1],
         loading: n > 20 ? `${labels[action][0]}…` : undefined,
-        run: () => postJson("/api/messages/batch", { messageIds: idsToProcess, action }),
+        run: () =>
+          postJson("/api/messages/batch", {
+            messageIds: idsToProcess,
+            action,
+            // Only this button, behind its confirmation, removes mail for good.
+            permanent: action === "delete" || undefined,
+          }),
       });
       if (ok !== undefined) {
         setSelectedMessageIds(new Set());

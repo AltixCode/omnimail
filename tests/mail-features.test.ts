@@ -240,3 +240,25 @@ test("saving a signature does not reset the account's sync state", async () => {
     await fx.cleanup();
   }
 });
+
+test("delete without an explicit permanent flag moves to Trash; permanent really removes", async () => {
+  const { fx, req, add } = await setup("softdelete");
+  try {
+    const swiped = await add(0, "swiped");
+    const purged = await add(0, "purged");
+    const call = (body: unknown) => batchRoute.POST(req("/api/messages/batch", "POST", body));
+
+    assert.equal((await call({ action: "delete", messageIds: [swiped.id] })).status, 200);
+    const moved = await prisma.message.findUnique({ where: { id: swiped.id } });
+    assert.equal(moved?.folderId, fx.folders[1]!.id);
+
+    // Deleting something that is already in Trash is final.
+    await call({ action: "delete", messageIds: [swiped.id] });
+    assert.equal(await prisma.message.findUnique({ where: { id: swiped.id } }), null);
+
+    await call({ action: "delete", messageIds: [purged.id], permanent: true });
+    assert.equal(await prisma.message.findUnique({ where: { id: purged.id } }), null);
+  } finally {
+    await fx.cleanup();
+  }
+});

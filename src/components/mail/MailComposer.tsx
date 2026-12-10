@@ -1,6 +1,6 @@
 "use client";
 
-import { containsSignature, forwardedAttachments, withSignature } from "@/lib/composer-extras";
+import { containsSignature, forwardedAttachments, plainTextToEditorHtml, withSignature } from "@/lib/composer-extras";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -775,11 +775,7 @@ export function MailComposer({
       if (editor && initializedEditorKeyRef.current !== sessionKey) {
         initializedEditorKeyRef.current = sessionKey;
         if (initialBody && initialBody.trim()) {
-          const bodyHtml = initialBody
-            .split("\n")
-            .map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : `<p><br></p>`))
-            .join("");
-          editor.commands.setContent(bodyHtml);
+          editor.commands.setContent(plainTextToEditorHtml(initialBody));
           editor.commands.focus("end");
         } else {
           editor.commands.setContent("<p></p>");
@@ -820,8 +816,8 @@ export function MailComposer({
         const senderStr = formatSenderString(replyToMessage.fromName, replyToMessage.fromAddress);
         const inner = sanitizeForQuoting(replyToMessage.bodyHtml, replyToMessage.bodyText);
         const typed = initialBody && initialBody.trim()
-          ? initialBody.split("\n").map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : `<p><br></p>`)).join("")
-          : "<p><br></p>";
+          ? plainTextToEditorHtml(initialBody)
+          : "<p></p>";
         // A forward's signature sits above the forwarded block, in the editor.
         const userHeader = withSignature(
           typed,
@@ -1152,13 +1148,6 @@ export function MailComposer({
     sessionKey,
   ]);
 
-  const textToEditorHtml = (text: string): string => {
-    return text
-      .split(/\n{2,}/)
-      .map((para) => `<p>${escapeHtml(para).replace(/\n/g, "<br>")}</p>`)
-      .join("");
-  };
-
   const handleAiRephrase = async () => {
     if (!editor) return;
     const currentText = editor.getText().trim();
@@ -1200,7 +1189,7 @@ export function MailComposer({
 
       const data = await res.json();
       if (data.text) {
-        editor.commands.setContent(textToEditorHtml(data.text));
+        editor.commands.setContent(plainTextToEditorHtml(data.text));
         setShowUndoBanner(true);
         setTimeout(() => setShowUndoBanner(false), 8000);
       }
@@ -1265,7 +1254,7 @@ export function MailComposer({
   const handleInsertAiResult = () => {
     if (!editor || !aiGeneratedResult) return;
     setPreviousEditorContent(editor.getHTML());
-    editor.commands.setContent(textToEditorHtml(aiGeneratedResult));
+    editor.commands.setContent(plainTextToEditorHtml(aiGeneratedResult));
     setShowUndoBanner(true);
     setTimeout(() => setShowUndoBanner(false), 8000);
     setAiGeneratedResult(null);
@@ -2345,7 +2334,7 @@ export function MailComposer({
               value=""
               onChange={(e) => {
                 const template = templates.find((t) => t.id === e.target.value);
-                if (template) editor?.chain().focus().insertContent(textToEditorHtml(template.body)).run();
+                if (template) editor?.chain().focus().insertContent(plainTextToEditorHtml(template.body)).run();
               }}
               className="text-xs font-medium text-slate-600 bg-transparent rounded-md border border-slate-300 py-1.5 px-2 max-w-36"
             >

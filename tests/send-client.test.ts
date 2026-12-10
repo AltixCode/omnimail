@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { signatureHtml, withSignature, forwardedAttachments, containsSignature } from "../src/lib/composer-extras";
+import { signatureHtml, withSignature, forwardedAttachments, containsSignature, plainTextToEditorHtml } from "../src/lib/composer-extras";
 
 test("a signature is escaped and separated from the body", () => {
   assert.equal(signatureHtml(""), "");
@@ -33,4 +33,22 @@ test("a draft that already carries the signature is recognised", () => {
   assert.equal(containsSignature("<p>hi</p>" + signatureHtml("Best,\nAta"), "Best,\nAta"), true);
   assert.equal(containsSignature("<p>hi Ata</p>", "Best,\nAta"), false);
   assert.equal(containsSignature("<p>hi</p>", ""), false);
+});
+
+// A quick reply carried into the full composer: the editor already spaces its
+// paragraphs, so a blank line must not become an extra empty paragraph.
+test("a blank line starts a new paragraph without adding an empty one", () => {
+  assert.equal(
+    plainTextToEditorHtml("Dear Elena,\n\nThank you.\n\n\n\nPlease proceed."),
+    "<p>Dear Elena,</p><p>Thank you.</p><p>Please proceed.</p>",
+  );
+});
+
+test("single newlines stay inside the paragraph, and CRLF is the same", () => {
+  assert.equal(plainTextToEditorHtml("Kind regards,\r\nAta"), "<p>Kind regards,<br>Ata</p>");
+});
+
+test("surrounding blank lines are dropped and markup is escaped", () => {
+  assert.equal(plainTextToEditorHtml("\n\n a < b & c \n  \n"), "<p> a &lt; b &amp; c</p>");
+  assert.equal(plainTextToEditorHtml("  \n "), "<p></p>");
 });

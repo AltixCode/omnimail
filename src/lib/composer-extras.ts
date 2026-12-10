@@ -52,3 +52,17 @@ export function containsSignature(bodyHtml: string, signature: string | null | u
   if (!signature?.trim()) return false;
   return plain(bodyHtml).includes(`-- ${signature.replace(/\s+/g, " ").trim()}`);
 }
+
+/**
+ * Typed or generated plain text as composer HTML. A blank line separates
+ * paragraphs; the editor's paragraph margin is the visible space, so no empty
+ * paragraph is added for it.
+ */
+export function plainTextToEditorHtml(text: string): string {
+  const paragraphs = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\s*\n/, "")
+    .trimEnd()
+    .split(/\n(?:[^\S\n]*\n)+/);
+  return paragraphs.map((p) => `<p>${escape(p).replaceAll("\n", "<br>")}</p>`).join("");
+}

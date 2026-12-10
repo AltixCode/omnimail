@@ -393,6 +393,9 @@ body {
   --color-teal-200: oklch(39% 0.085 182);
 }
 :root[data-theme="dark"] .bg-white { background-color: var(--surface); }
+/* Variant and translucent white need their own rules: the one above misses them. */
+:root[data-theme="dark"] :is(.focus\:bg-white:focus, .hover\:bg-white:hover) { background-color: var(--surface); }
+:root[data-theme="dark"] :is(.bg-white\/80, .bg-white\/90, .hover\:bg-white\/70:hover) { background-color: color-mix(in oklch, var(--surface) 80%, transparent); }
 :root[data-theme="dark"] :is(.text-blue-700, .text-blue-800, .text-blue-900, .text-blue-950) { color: oklch(84% 0.09 259); }
 :root[data-theme="dark"] :is(.text-sky-700, .text-sky-800, .text-sky-900, .text-sky-950) { color: oklch(84% 0.09 237); }
 :root[data-theme="dark"] :is(.text-indigo-700, .text-indigo-800, .text-indigo-900, .text-indigo-950) { color: oklch(84% 0.09 277); }

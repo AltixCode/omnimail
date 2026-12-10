@@ -193,6 +193,16 @@ body {
   --toast-warning: oklch(0.58 0.14 70);
   --toast-info: oklch(0.5 0.14 255);
 }
+:root[data-theme="dark"] {
+  --toast-bg: oklch(0.27 0.02 260);
+  --toast-fg: oklch(0.95 0.006 255);
+  --toast-muted: oklch(0.8 0.015 258);
+  --toast-border: oklch(0.38 0.02 260);
+  --toast-success: oklch(0.72 0.14 155);
+  --toast-error: oklch(0.7 0.17 27);
+  --toast-warning: oklch(0.77 0.13 75);
+  --toast-info: oklch(0.72 0.12 255);
+}
 
 .omni-toaster {
   position: fixed;
@@ -299,3 +309,133 @@ body {
   .omni-toast { transition: none; }
   .omni-toast-icon[data-spin] { animation: none; }
 }
+
+/* ---- Mail list density and preview (user settings) ---- */
+.mail-snippet {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+[data-preview="1"] .mail-snippet { -webkit-line-clamp: 1; }
+[data-preview="0"] .mail-snippet { display: none; }
+[data-density="compact"] .mail-row { padding-block: 0.375rem; }
+
+/* ---- Menus anchored to their button; centred where unsupported ---- */
+@supports (position-area: bottom) {
+  .anchored-menu {
+    margin: 0.25rem 0 0;
+    inset: auto;
+    position-area: bottom span-left;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
+/* Email bodies are written for white paper, whatever the app theme. */
+.theme-paper {
+  color-scheme: light;
+  background-color: white;
+}
+
+/* ---- Dark theme: remap the neutral scale and tints (set by usePreferences) ---- */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: oklch(19% 0.018 262);
+  --background: oklch(16% 0.018 262);
+  --foreground: oklch(94% 0.008 255);
+  --color-slate-50: oklch(22% 0.022 258);
+  --color-slate-100: oklch(25% 0.022 258);
+  --color-slate-200: oklch(31% 0.022 258);
+  --color-slate-300: oklch(41% 0.022 258);
+  --color-slate-400: oklch(64% 0.012 258);
+  --color-slate-500: oklch(72% 0.012 258);
+  --color-slate-600: oklch(79% 0.012 258);
+  --color-slate-700: oklch(85% 0.012 258);
+  --color-slate-800: oklch(91% 0.012 258);
+  --color-slate-900: oklch(95% 0.012 258);
+  --color-slate-950: oklch(98% 0.012 258);
+  --color-blue-50: oklch(25% 0.045 259);
+  --color-blue-100: oklch(30% 0.065 259);
+  --color-blue-200: oklch(39% 0.085 259);
+  --color-sky-50: oklch(25% 0.045 237);
+  --color-sky-100: oklch(30% 0.065 237);
+  --color-sky-200: oklch(39% 0.085 237);
+  --color-indigo-50: oklch(25% 0.045 277);
+  --color-indigo-100: oklch(30% 0.065 277);
+  --color-indigo-200: oklch(39% 0.085 277);
+  --color-violet-50: oklch(25% 0.045 293);
+  --color-violet-100: oklch(30% 0.065 293);
+  --color-violet-200: oklch(39% 0.085 293);
+  --color-purple-50: oklch(25% 0.045 304);
+  --color-purple-100: oklch(30% 0.065 304);
+  --color-purple-200: oklch(39% 0.085 304);
+  --color-rose-50: oklch(25% 0.045 16);
+  --color-rose-100: oklch(30% 0.065 16);
+  --color-rose-200: oklch(39% 0.085 16);
+  --color-red-50: oklch(25% 0.045 27);
+  --color-red-100: oklch(30% 0.065 27);
+  --color-red-200: oklch(39% 0.085 27);
+  --color-orange-50: oklch(25% 0.045 48);
+  --color-orange-100: oklch(30% 0.065 48);
+  --color-orange-200: oklch(39% 0.085 48);
+  --color-amber-50: oklch(25% 0.045 75);
+  --color-amber-100: oklch(30% 0.065 75);
+  --color-amber-200: oklch(39% 0.085 75);
+  --color-emerald-50: oklch(25% 0.045 163);
+  --color-emerald-100: oklch(30% 0.065 163);
+  --color-emerald-200: oklch(39% 0.085 163);
+  --color-green-50: oklch(25% 0.045 150);
+  --color-green-100: oklch(30% 0.065 150);
+  --color-green-200: oklch(39% 0.085 150);
+  --color-teal-50: oklch(25% 0.045 182);
+  --color-teal-100: oklch(30% 0.065 182);
+  --color-teal-200: oklch(39% 0.085 182);
+}
+:root[data-theme="dark"] .bg-white { background-color: var(--surface); }
+:root[data-theme="dark"] :is(.text-blue-700, .text-blue-800, .text-blue-900, .text-blue-950) { color: oklch(84% 0.09 259); }
+:root[data-theme="dark"] :is(.text-sky-700, .text-sky-800, .text-sky-900, .text-sky-950) { color: oklch(84% 0.09 237); }
+:root[data-theme="dark"] :is(.text-indigo-700, .text-indigo-800, .text-indigo-900, .text-indigo-950) { color: oklch(84% 0.09 277); }
+:root[data-theme="dark"] :is(.text-violet-700, .text-violet-800, .text-violet-900, .text-violet-950) { color: oklch(84% 0.09 293); }
+:root[data-theme="dark"] :is(.text-purple-700, .text-purple-800, .text-purple-900, .text-purple-950) { color: oklch(84% 0.09 304); }
+:root[data-theme="dark"] :is(.text-rose-700, .text-rose-800, .text-rose-900, .text-rose-950) { color: oklch(84% 0.09 16); }
+:root[data-theme="dark"] :is(.text-red-700, .text-red-800, .text-red-900, .text-red-950) { color: oklch(84% 0.09 27); }
+:root[data-theme="dark"] :is(.text-orange-700, .text-orange-800, .text-orange-900, .text-orange-950) { color: oklch(84% 0.09 48); }
+:root[data-theme="dark"] :is(.text-amber-700, .text-amber-800, .text-amber-900, .text-amber-950) { color: oklch(84% 0.09 75); }
+:root[data-theme="dark"] :is(.text-emerald-700, .text-emerald-800, .text-emerald-900, .text-emerald-950) { color: oklch(84% 0.09 163); }
+:root[data-theme="dark"] :is(.text-green-700, .text-green-800, .text-green-900, .text-green-950) { color: oklch(84% 0.09 150); }
+:root[data-theme="dark"] :is(.text-teal-700, .text-teal-800, .text-teal-900, .text-teal-950) { color: oklch(84% 0.09 182); }
+/* The tint variables are dark now, so light tinted text needs its own value. */
+:root[data-theme="dark"] :is(.text-blue-50, .text-blue-100, .text-blue-200) { color: oklch(89% 0.06 259); }
+:root[data-theme="dark"] :is(.text-sky-50, .text-sky-100, .text-sky-200) { color: oklch(89% 0.06 237); }
+:root[data-theme="dark"] :is(.text-indigo-50, .text-indigo-100, .text-indigo-200) { color: oklch(89% 0.06 277); }
+:root[data-theme="dark"] :is(.text-violet-50, .text-violet-100, .text-violet-200) { color: oklch(89% 0.06 293); }
+:root[data-theme="dark"] :is(.text-purple-50, .text-purple-100, .text-purple-200) { color: oklch(89% 0.06 304); }
+:root[data-theme="dark"] :is(.text-rose-50, .text-rose-100, .text-rose-200) { color: oklch(89% 0.06 16); }
+:root[data-theme="dark"] :is(.text-red-50, .text-red-100, .text-red-200) { color: oklch(89% 0.06 27); }
+:root[data-theme="dark"] :is(.text-orange-50, .text-orange-100, .text-orange-200) { color: oklch(89% 0.06 48); }
+:root[data-theme="dark"] :is(.text-amber-50, .text-amber-100, .text-amber-200) { color: oklch(89% 0.06 75); }
+:root[data-theme="dark"] :is(.text-emerald-50, .text-emerald-100, .text-emerald-200) { color: oklch(89% 0.06 163); }
+:root[data-theme="dark"] :is(.text-green-50, .text-green-100, .text-green-200) { color: oklch(89% 0.06 150); }
+:root[data-theme="dark"] :is(.text-teal-50, .text-teal-100, .text-teal-200) { color: oklch(89% 0.06 182); }
+
+/* Surfaces that are dark in both themes keep the original neutral scale. */
+:root[data-theme="dark"] :is(body, .app-shell) {
+  background-color: var(--background);
+  color: var(--foreground);
+}
+:root[data-theme="dark"] :is(.bg-slate-800, .bg-slate-900, .bg-slate-950):not(body, .app-shell) {
+  --color-slate-50: oklch(98.4% 0.003 247.858);
+  --color-slate-100: oklch(96.8% 0.007 247.896);
+  --color-slate-200: oklch(92.9% 0.013 255.508);
+  --color-slate-300: oklch(86.9% 0.022 252.894);
+  --color-slate-400: oklch(70.4% 0.04 256.788);
+  --color-slate-500: oklch(55.4% 0.046 257.417);
+  --color-slate-600: oklch(44.6% 0.043 257.281);
+  --color-slate-700: oklch(37.2% 0.044 257.287);
+  --color-slate-800: oklch(27.9% 0.041 260.031);
+  --color-slate-900: oklch(20.8% 0.042 265.755);
+  --color-slate-950: oklch(12.9% 0.042 264.695);
+}
+:root[data-theme="dark"] .ProseMirror :is(code, th) { background-color: oklch(27% 0.02 258); color: inherit; }
+:root[data-theme="dark"] .ProseMirror a { color: oklch(78% 0.12 250); }

@@ -1,5 +1,7 @@
 "use client";
 
+import { PreferencesPanel } from "@/components/settings/PreferencesPanel";
+import type { Preferences } from "@/lib/preferences";
 import React, { useState, useEffect } from "react";
 import {
   X,
@@ -46,6 +48,7 @@ import { ActivityLogPanel } from "./ActivityLogPanel";
 import { getAllSupportedTimezones } from "@/lib/timezone";
 
 interface Account {
+  signature?: string | null;
   id: string;
   label: string;
   emailAddress: string;
@@ -81,9 +84,11 @@ interface AccountModalProps {
   accounts: Account[];
   onClose: () => void;
   onRefresh: () => void;
-  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity";
+  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences";
   currentUser?: { id: string; email: string; name?: string | null } | null;
   onAccountDeleted?: () => void;
+  preferences: Preferences;
+  onPreferencesChange: (patch: Partial<Preferences>) => void;
 }
 
 export function AccountModal({
@@ -93,9 +98,11 @@ export function AccountModal({
   initialTab = "list",
   currentUser,
   onAccountDeleted,
+  preferences,
+  onPreferencesChange,
 }: AccountModalProps) {
   const [activeTab, setActiveTab] = useState<
-    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity"
+    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences"
   >(initialTab);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState<string>("");
@@ -1087,13 +1094,13 @@ export function AccountModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+    <div data-modal className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
       <div className="bg-white rounded-xl shadow-2xl border border-slate-200 max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in-50 zoom-in-95">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-900 text-white">
           <div className="flex items-center gap-2">
             <Mail className="w-5 h-5 text-blue-400" />
-            <h3 className="text-base font-bold">Mail & Calendar Accounts</h3>
+            <h3 className="text-base font-bold">Settings</h3>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-white transition-colors">
             <X className="w-5 h-5" />
@@ -1103,11 +1110,21 @@ export function AccountModal({
         {/* Tab Switcher */}
         <div className="flex border-b border-slate-200 bg-slate-50 px-6 pt-2 overflow-x-auto scrollbar-none">
           <button
+            onClick={() => setActiveTab("preferences")}
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors ${
+              activeTab === "preferences"
+                ? "border-blue-600 text-blue-600"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            Preferences
+          </button>
+          <button
             onClick={() => {
               resetForm();
               setActiveTab("list");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors ${
               activeTab === "list"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1122,7 +1139,7 @@ export function AccountModal({
               }
               setActiveTab("add");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "add"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1144,7 +1161,7 @@ export function AccountModal({
             onClick={() => {
               setActiveTab("sync");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "sync"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1158,7 +1175,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("notifications");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "notifications"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1172,7 +1189,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("images");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "images"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1191,7 +1208,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("timezone");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "timezone"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1205,7 +1222,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("ai");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "ai"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1219,7 +1236,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("backup");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "backup"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1233,7 +1250,7 @@ export function AccountModal({
               resetForm();
               setActiveTab("activity");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "activity"
                 ? "border-blue-600 text-blue-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1250,7 +1267,7 @@ export function AccountModal({
               setDeleteAccountError(null);
               setActiveTab("account");
             }}
-            className={`pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === "account"
                 ? "border-rose-600 text-rose-600"
                 : "border-transparent text-slate-500 hover:text-slate-800"
@@ -1263,6 +1280,14 @@ export function AccountModal({
 
         {/* Content Area */}
         <div className="flex-1 overflow-y-auto p-6">
+          {activeTab === "preferences" && (
+            <PreferencesPanel
+              preferences={preferences}
+              onChange={onPreferencesChange}
+              accounts={accounts}
+              onAccountsChanged={onRefresh}
+            />
+          )}
           {activeTab === "list" && (
             <div className="space-y-3">
               {accounts.length === 0 ? (

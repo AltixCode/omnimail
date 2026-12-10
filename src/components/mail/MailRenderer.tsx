@@ -241,7 +241,7 @@ export function MailRenderer({
   }, []);
 
   return (
-    <div className="w-full relative overflow-hidden rounded-md border border-slate-200 bg-white">
+    <div className="theme-paper w-full relative overflow-hidden rounded-md border border-slate-200">
       <iframe
         ref={iframeRef}
         srcDoc={processedHtml}

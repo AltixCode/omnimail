@@ -35,7 +35,7 @@ export interface Preferences {
 export const DEFAULT_PREFERENCES: Preferences = {
   theme: "system",
   density: "comfortable",
-  previewLines: 1,
+  previewLines: 2,
   swipeLeft: "archive",
   swipeRight: "trash",
   confirmDelete: false,

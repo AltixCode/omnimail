@@ -1,5 +1,6 @@
 "use client";
 
+import { containsSignature, forwardedAttachments, withSignature } from "@/lib/composer-extras";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -74,13 +75,16 @@ interface Account {
   id: string;
   label: string;
   emailAddress: string;
+  signature?: string | null;
 }
 
 interface AttachmentItem {
   filename: string;
   contentType: string;
   size: number;
-  content: string; // base64
+  content: string; // base64; empty for a forwarded attachment
+  /** Forwarding: the server copies this stored attachment's bytes. */
+  sourceAttachmentId?: string;
 }
 
 interface MailComposerProps {
@@ -102,6 +106,13 @@ interface MailComposerProps {
     account?: {
       emailAddress?: string | null;
     } | null;
+    attachments?: Array<{
+      id: string;
+      filename: string;
+      contentType: string;
+      size: number;
+      contentId?: string | null;
+    }>;
   } | null;
   threadMessages?: Array<{
     id?: string;
@@ -159,6 +170,9 @@ interface MailComposerProps {
   showHeader?: boolean;
   onClose: () => void;
   onSent?: () => void;
+  undoSendSeconds?: number;
+  templates?: Array<{ id: string; name: string; body: string }>;
+  onUndoSend?: (draftId: string) => void;
 }
 
 export function MailComposer({
@@ -173,6 +187,9 @@ export function MailComposer({
   showHeader = false,
   onClose,
   onSent,
+  undoSendSeconds = 0,
+  templates = [],
+  onUndoSend,
 }: MailComposerProps) {
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     draftMessage?.accountId || scheduledEmail?.accountId || defaultAccountId || accounts[0]?.id || ""
@@ -190,6 +207,14 @@ export function MailComposer({
   const [subject, setSubject] = useState<string>("");
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [isSending, setIsSending] = useState<boolean>(false);
+  const [includeSignature, setIncludeSignature] = useState<boolean>(true);
+  const signature = accounts.find((a) => a.id === selectedAccountId)?.signature?.trim() || "";
+  // Forwards carry it inside the editor; reopened drafts may already hold it.
+  const canAppendSignature =
+    Boolean(signature) &&
+    mode !== "forward" &&
+    !containsSignature(draftMessage?.bodyHtml || scheduledEmail?.bodyHtml || "", signature);
+  const appendSignature = canAppendSignature && includeSignature;
 
   // Scheduled send state
   const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false);
@@ -772,6 +797,10 @@ export function MailComposer({
         const cleanSubj = replyToMessage.subject || "";
         const nextSubject = cleanSubj.toLowerCase().startsWith("fwd:") ? cleanSubj : `Fwd: ${cleanSubj}`;
         setSubject(nextSubject);
+        const carried = forwardedAttachments(replyToMessage.attachments, replyToMessage.bodyHtml).map(
+          (a) => ({ ...a, content: "" }),
+        );
+        setAttachments(carried);
 
         initMetaSnapshotRef.current = {
           key: sessionKey,
@@ -780,7 +809,7 @@ export function MailComposer({
           cc: [],
           bcc: [],
           subject: nextSubject,
-          attachments: [],
+          attachments: carried,
         };
         applyBaselineIfReady(sessionKey);
       }
@@ -790,9 +819,14 @@ export function MailComposer({
         const dateStr = formatQuoteDate(replyToMessage.date);
         const senderStr = formatSenderString(replyToMessage.fromName, replyToMessage.fromAddress);
         const inner = sanitizeForQuoting(replyToMessage.bodyHtml, replyToMessage.bodyText);
-        const userHeader = initialBody && initialBody.trim()
+        const typed = initialBody && initialBody.trim()
           ? initialBody.split("\n").map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : `<p><br></p>`)).join("")
           : "<p><br></p>";
+        // A forward's signature sits above the forwarded block, in the editor.
+        const userHeader = withSignature(
+          typed,
+          accounts.find((a) => a.id === selectedAccountId)?.signature,
+        );
         const fwdHtml = `
           ${userHeader}
           <div class="gmail_quote">
@@ -1291,6 +1325,11 @@ export function MailComposer({
       let htmlContent = cleanRedundantListMarkers(rawHtml);
       let textContent = editorRef.current?.getText() || editor?.getText() || "";
 
+      if (appendSignature) {
+        htmlContent = withSignature(htmlContent, signature);
+        textContent = `${textContent}\n\n-- \n${signature}`;
+      }
+
       if (replyToMessage && (mode === "reply" || mode === "reply-all") && includeQuote) {
         const quotedHtml = buildQuotedHtml(replyToMessage);
         const quotedText = buildQuotedPlaintext(replyToMessage);
@@ -1316,9 +1355,11 @@ export function MailComposer({
           threadId: replyToMessage?.threadId || replyToMessage?.messageId || undefined,
           attachments: attachments.length > 0 ? attachments : undefined,
           draftId: activeDraftId || undefined,
+          delaySeconds: undoSendSeconds || undefined,
         },
         {
           clientSendId: clientSendIdRef.current,
+          onUndone: onUndoSend,
           // The toast's Retry got it out after this attempt gave up: finish
           // exactly as a first-time success would.
           onRetrySuccess: () => {
@@ -1380,6 +1421,11 @@ export function MailComposer({
       let rawHtml = editorRef.current?.getHTML() || editor?.getHTML() || "";
       let htmlContent = cleanRedundantListMarkers(rawHtml);
       let textContent = editorRef.current?.getText() || editor?.getText() || "";
+
+      if (appendSignature) {
+        htmlContent = withSignature(htmlContent, signature);
+        textContent = `${textContent}\n\n-- \n${signature}`;
+      }
 
       if (replyToMessage && (mode === "reply" || mode === "reply-all") && includeQuote) {
         const quotedHtml = buildQuotedHtml(replyToMessage);
@@ -2170,6 +2216,22 @@ export function MailComposer({
         <EditorContent editor={editor} />
       </div>
 
+      {canAppendSignature && (
+        <div className="border-t border-slate-200 px-4 py-2 text-xs text-slate-500 flex items-start justify-between gap-3">
+          <p className={`min-w-0 whitespace-pre-line line-clamp-3 ${includeSignature ? "" : "line-through"}`}>
+            {signature}
+          </p>
+          <label className="flex items-center gap-1.5 shrink-0 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeSignature}
+              onChange={(e) => setIncludeSignature(e.target.checked)}
+            />
+            Signature
+          </label>
+        </div>
+      )}
+
       {/* Quoted Email Section (Gmail-Style Trimmed Content) */}
       {replyToMessage && (mode === "reply" || mode === "reply-all") && (
         <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2 text-xs select-none">
@@ -2276,6 +2338,27 @@ export function MailComposer({
               className="hidden"
             />
           </label>
+
+          {templates.length > 0 && (
+            <select
+              aria-label="Insert a template"
+              value=""
+              onChange={(e) => {
+                const template = templates.find((t) => t.id === e.target.value);
+                if (template) editor?.chain().focus().insertContent(textToEditorHtml(template.body)).run();
+              }}
+              className="text-xs font-medium text-slate-600 bg-transparent rounded-md border border-slate-300 py-1.5 px-2 max-w-36"
+            >
+              <option value="" disabled>
+                Templates
+              </option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          )}
 
           <div className="w-[1px] h-4 bg-slate-300 mx-1" />
 

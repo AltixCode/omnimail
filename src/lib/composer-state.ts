@@ -74,6 +74,7 @@ export function mergeRecipientChips(
 }
 
 export interface DraftFingerprintAttachment {
+  sourceAttachmentId?: string;
   filename: string;
   size: number;
   content: string;
@@ -102,7 +103,7 @@ export function buildDraftFingerprint(state: DraftFingerprintState): string {
     subject: state.subject,
     bodyHtml: state.bodyHtml,
     attachments: state.attachments.map(
-      (att) => `${att.filename}:${att.size}:${att.content.length}`
+      (att) => `${att.filename}:${att.size}:${att.content.length}:${att.sourceAttachmentId ?? ""}`
     ),
   });
 }

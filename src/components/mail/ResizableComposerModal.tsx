@@ -147,6 +147,7 @@ export function ResizableComposerModal({
           isDraggingHandle ? "select-none cursor-grabbing" : ""
         } ${isMinimized ? "hidden" : ""}`}
         aria-hidden={isMinimized}
+        data-modal={isMinimized ? undefined : true}
       >
       <div
         ref={containerRef}

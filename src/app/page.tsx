@@ -1,5 +1,10 @@
 "use client";
 
+import { usePreferences } from "@/hooks/usePreferences";
+import { shortcutFor, type ShortcutAction } from "@/lib/shortcuts";
+import { SnoozeMenu } from "@/components/mail/SnoozeMenu";
+import { ShortcutsDialog } from "@/components/mail/ShortcutsDialog";
+import { AlarmClock } from "lucide-react";
 import React, {
   useState,
   useEffect,
@@ -81,7 +86,7 @@ import {
 } from "@/lib/email-quote";
 import { resolveReplyRecipients } from "@/lib/email-reply";
 import { apiJson, postJson, runAction } from "@/lib/client-actions";
-import { sendWithFeedback } from "@/lib/send-client";
+import { heldSends, sendWithFeedback } from "@/lib/send-client";
 import { toast } from "@/lib/toast";
 import {
   buildNotificationUrl,
@@ -160,6 +165,7 @@ interface MessageListItem {
 }
 
 interface FullMessage extends MessageListItem {
+  unsubscribe?: { url?: string; mailto?: string } | null;
   ccAddresses?: string | null;
   bccAddresses?: string | null;
   replyTo?: string | null;
@@ -1000,7 +1006,7 @@ export default function OmniMailApp() {
   // Account Modal
   const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
   const [accountModalTab, setAccountModalTab] = useState<
-    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account"
+    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "preferences"
   >("list");
 
   // Trusted Senders (Remote Images automatic loading)
@@ -1119,6 +1125,11 @@ export default function OmniMailApp() {
     email: string;
     name?: string | null;
   } | null>(null);
+  const { preferences, updatePreferences } = usePreferences(Boolean(currentUser));
+  // For effects that must read the latest settings without re-running on change.
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const [isShortcutHelpOpen, setIsShortcutHelpOpen] = useState(false);
   const [setupRequired, setSetupRequired] = useState<boolean>(false);
   const [oidcEnabled, setOidcEnabled] = useState<boolean>(false);
 
@@ -1470,7 +1481,7 @@ export default function OmniMailApp() {
         (senderEmail.includes("@") &&
           trustedSenders.has(senderEmail.slice(senderEmail.indexOf("@"))))),
     );
-    setLoadRemoteImages(isAutoTrusted);
+    setLoadRemoteImages(preferencesRef.current.remoteImages === "always" || isAutoTrusted);
 
     fetch(`/api/messages/${selectedMessageId}`)
       .then((res) => (res.ok ? res.json() : null))
@@ -1531,7 +1542,7 @@ export default function OmniMailApp() {
           });
 
           // Mark as read if not already
-          if (!data.message.isRead) {
+          if (!data.message.isRead && preferencesRef.current.markReadOnOpen) {
             fetch(`/api/messages/${selectedMessageId}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
@@ -1580,8 +1591,13 @@ export default function OmniMailApp() {
         loadMessages(true, false);
       },
       onScheduledUpdated: (data) => {
+        const held = heldSends.get(String(data?.id || ""));
+        if (held && data?.action !== "retrying" && data?.action !== "created") {
+          heldSends.delete(String(data?.id));
+        }
         if (data?.action === "sent") {
-          toast.success("Scheduled message sent", {
+          toast.success(held ? "Message sent" : "Scheduled message sent", {
+            id: held,
             description: data.subject ? `"${data.subject}" · saved to Sent` : "Saved to Sent",
           });
         } else if (data?.action === "retrying") {
@@ -1590,7 +1606,8 @@ export default function OmniMailApp() {
           });
         } else if (data?.action === "failed") {
           const cleanId = String(data.id || "");
-          toast.error("Scheduled message failed", {
+          toast.error(held ? "Message not sent" : "Scheduled message failed", {
+            id: held,
             description: data.error || "The mail server refused it.",
             action: cleanId
               ? {
@@ -1877,10 +1894,40 @@ export default function OmniMailApp() {
   };
 
   // Move Message to Trash / Delete
-  const handleDeleteMessage = (msgId: string) =>
-    removeFromListAfter(msgId, "Delete", "Moved to Trash", () =>
+  const handleDeleteMessage = (msgId: string) => {
+    if (preferencesRef.current.confirmDelete && !window.confirm("Delete this message?")) return;
+    return removeFromListAfter(msgId, "Delete", "Moved to Trash", () =>
       apiJson(`/api/messages/${msgId}`, { method: "DELETE" }),
     );
+  };
+
+  const handleSnoozeMessage = (msgId: string, until: Date | null) =>
+    removeFromListAfter(
+      msgId,
+      until ? "Snooze" : "Unsnooze",
+      until ? `Snoozed until ${until.toLocaleString()}` : "Back in the Inbox",
+      () =>
+        postJson("/api/messages/batch", {
+          messageIds: [msgId],
+          action: until ? "snooze" : "unsnooze",
+          until: until?.toISOString(),
+        }),
+    );
+
+  const handleViewAction = async (action: "mark-read" | "delete") => {
+    const view = currentView === "drafts" || currentView === "sent" ? "all" : currentView;
+    const name = view === "spam" ? "Spam" : "Trash";
+    if (action === "delete" && !window.confirm(`Permanently delete everything in ${name}?`)) return;
+    const done = await runAction({
+      label: action === "delete" ? `Empty ${name}` : "Mark all as read",
+      success: action === "delete" ? `${name} emptied` : "All marked as read",
+      run: () =>
+        postJson("/api/messages/batch", { action, view, accountId: selectedAccountId || undefined }),
+    });
+    if (done === undefined) return;
+    loadMessages(true, false);
+    loadAccountsAndFolders();
+  };
 
   // Archive Single Message
   const handleArchiveMessage = (msgId: string) =>
@@ -1991,6 +2038,58 @@ export default function OmniMailApp() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [messages, selectedMessageIds]);
+
+  // Single-key shortcuts (Gmail-style), read through a ref so the listener is bound once.
+  const shortcutHandlers = useRef<(action: ShortcutAction) => void>(() => {});
+  shortcutHandlers.current = (action) => {
+    if (currentTab !== "mail") return;
+    if (action === "help") return setIsShortcutHelpOpen(true);
+    if (action === "compose") {
+      setComposerMode("new");
+      setComposerDraftMessage(null);
+      setComposerScheduledEmail(null);
+      setComposerInitialBody("");
+      return setIsComposerOpen(true);
+    }
+    if (action === "search") {
+      document.querySelector<HTMLInputElement>("input[data-mail-search]")?.focus();
+      return;
+    }
+    const index = messages.findIndex((m) => m.id === selectedMessageId);
+    if (action === "next" || action === "previous") {
+      const next = messages[index === -1 ? 0 : index + (action === "next" ? 1 : -1)];
+      if (next) handleSelectMessage(next.id);
+      return;
+    }
+    const current = messages[index];
+    if (!current || currentView === "scheduled") return;
+    if (action === "archive") return void handleArchiveMessage(current.id);
+    if (action === "delete") return void handleDeleteMessage(current.id);
+    if (action === "star") return void handleToggleStar(current.id, current.isStarred);
+    if (action === "toggle-read") return void handleToggleRead(current.id, current.isRead);
+    // reply, reply-all, forward
+    setComposerTargetMessage(quickReplyTargetMsg);
+    setComposerInitialBody("");
+    setComposerMode(action);
+    setIsComposerOpen(true);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!preferencesRef.current.keyboardShortcuts || e.defaultPrevented) return;
+      const target = document.activeElement as HTMLElement | null;
+      const typing =
+        Boolean(target?.isContentEditable) ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName ?? "") ||
+        Boolean(document.querySelector("dialog[open], [data-modal]"));
+      const action = shortcutFor({ key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, altKey: e.altKey, typing });
+      if (!action) return;
+      e.preventDefault();
+      shortcutHandlers.current(action);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const handleSelectByFilter = (
     type: "all" | "none" | "read" | "unread" | "starred",
@@ -2404,7 +2503,7 @@ export default function OmniMailApp() {
 
   return (
     <ErrorBoundary>
-      <div className="flex h-screen w-screen overflow-hidden bg-slate-900 text-slate-100 select-none">
+      <div className="app-shell flex h-screen w-screen overflow-hidden bg-slate-900 text-slate-100 select-none">
         {/* ========================================================================= */}
         {/* 1. LEFT PANE / SIDEBAR NAVIGATION */}
         {/* ========================================================================= */}
@@ -2458,7 +2557,7 @@ export default function OmniMailApp() {
 
               <button
                 onClick={() => {
-                  setAccountModalTab("list");
+                  setAccountModalTab("preferences");
                   setIsAccountModalOpen(true);
                 }}
                 className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
@@ -2633,6 +2732,21 @@ export default function OmniMailApp() {
                     {unifiedCounts.scheduled}
                   </span>
                 )}
+              </button>
+
+              <button
+                onClick={() => {
+                  setSelectedAccountId(null);
+                  handleNavigateFolder("snoozed");
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg font-medium transition-colors ${
+                  currentTab === "mail" && currentView === "snoozed" && !selectedFolderId && !selectedAccountId
+                    ? "bg-slate-800 text-white"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
+                }`}
+              >
+                <AlarmClock className="w-4 h-4 text-amber-400" />
+                <span>Snoozed</span>
               </button>
 
               <button
@@ -3232,6 +3346,7 @@ export default function OmniMailApp() {
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
+                    data-mail-search
                     placeholder="Search in mail (e.g. from:amy larger:5M)..."
                     className="w-full pl-9 pr-16 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
                   />
@@ -3729,6 +3844,27 @@ export default function OmniMailApp() {
                       </div>
                     </div>
 
+                    {!selectedFolderId && (currentView === "trash" || currentView === "spam") && (
+                      <button
+                        type="button"
+                        onClick={() => handleViewAction("delete")}
+                        className="px-2 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-50 rounded-md whitespace-nowrap"
+                      >
+                        Empty
+                      </button>
+                    )}
+                    {!selectedFolderId && (currentView === "inbox" || currentView === "archive" || currentView === "spam") && (
+                      <button
+                        type="button"
+                        onClick={() => handleViewAction("mark-read")}
+                        className="p-1 text-slate-400 hover:text-slate-600 rounded transition-colors"
+                        title="Mark all as read"
+                        aria-label="Mark all as read"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
                     <button
                       onClick={handleTriggerSync}
                       className="p-1 text-slate-400 hover:text-slate-600 rounded transition-colors"
@@ -3746,6 +3882,8 @@ export default function OmniMailApp() {
               <div
                 ref={messagesContainerRef}
                 onScroll={handleMessageListScroll}
+                data-density={preferences.density}
+                data-preview={preferences.previewLines}
                 className="flex-1 overflow-y-auto divide-y divide-slate-100 [overflow-anchor:none] [scrollbar-gutter:stable]"
               >
                 {isLoadingMessages && messages.length > 0 && (
@@ -3819,7 +3957,7 @@ export default function OmniMailApp() {
                             handleSelectMessage(msg.id);
                           }
                         }}
-                        className={`group p-3 cursor-pointer transition-colors relative flex items-start gap-2.5 select-none ${
+                        className={`mail-row group p-3 cursor-pointer transition-colors relative flex items-start gap-2.5 select-none ${
                           isBeingDragged
                             ? "opacity-40 border border-dashed border-blue-400 bg-blue-50/40"
                             : isBatchSelected
@@ -3945,7 +4083,7 @@ export default function OmniMailApp() {
                           </div>
 
                           {/* Snippet */}
-                          <p className="text-[11px] text-slate-500 line-clamp-2 leading-relaxed">
+                          <p className="mail-snippet text-[11px] text-slate-500 leading-relaxed">
                             {msg.snippet || "(No content)"}
                           </p>
 
@@ -4062,8 +4200,8 @@ export default function OmniMailApp() {
                     <div className="h-0.5 bg-blue-600 animate-pulse w-full shrink-0" />
                   )}
                   {/* Action Bar Header */}
-                  <div className="flex items-center justify-between px-6 py-3 border-b border-slate-200 bg-white">
-                    <div className="flex items-center gap-1.5">
+                  <div className="@container flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 bg-white">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={handleClearSelectedMessage}
@@ -4170,14 +4308,14 @@ export default function OmniMailApp() {
                             onClick={() => {
                               setComposerTargetMessage(quickReplyTargetMsg);
                               setComposerInitialBody(quickReplyText);
-                              setComposerMode("reply");
+                              setComposerMode(preferences.defaultReplyAll ? "reply-all" : "reply");
                               setIsComposerOpen(true);
                             }}
                             className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
                             title="Reply"
                           >
                             <Reply className="w-3.5 h-3.5 text-slate-600" />
-                            <span>Reply</span>
+                            <span className="hidden whitespace-nowrap @3xl:inline">Reply</span>
                           </button>
 
                           <button
@@ -4191,7 +4329,7 @@ export default function OmniMailApp() {
                             title="Reply All"
                           >
                             <ReplyAll className="w-3.5 h-3.5 text-slate-600" />
-                            <span>Reply All</span>
+                            <span className="hidden whitespace-nowrap @3xl:inline">Reply All</span>
                           </button>
 
                           <button
@@ -4205,7 +4343,7 @@ export default function OmniMailApp() {
                             title="Forward"
                           >
                             <Forward className="w-3.5 h-3.5 text-slate-600" />
-                            <span>Forward</span>
+                            <span className="hidden whitespace-nowrap @3xl:inline">Forward</span>
                           </button>
                         </>
                       )}
@@ -4242,7 +4380,7 @@ export default function OmniMailApp() {
                             }`}
                           />
                         )}
-                        <span>
+                        <span className="hidden whitespace-nowrap @3xl:inline">
                           {translatingMessageIds.has(activeDisplayMessage.id)
                             ? "Translating..."
                             : showTranslated[activeDisplayMessage.id]
@@ -4306,6 +4444,32 @@ export default function OmniMailApp() {
                       >
                         <Archive className="w-4 h-4" />
                       </button>
+
+                      {currentView === "snoozed" ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSnoozeMessage(activeDisplayMessage.id, null)}
+                          className="px-2.5 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-50 rounded-lg"
+                        >
+                          Unsnooze
+                        </button>
+                      ) : (
+                        <SnoozeMenu
+                          onSnooze={(until) => handleSnoozeMessage(activeDisplayMessage.id, until)}
+                        />
+                      )}
+
+                      {fullMessage?.id === activeDisplayMessage.id && fullMessage.unsubscribe && (
+                        <a
+                          href={fullMessage.unsubscribe.url ?? fullMessage.unsubscribe.mailto}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                          title="Leave this mailing list"
+                        >
+                          Unsubscribe
+                        </a>
+                      )}
 
                       {currentView === "spam" ||
                       activeDisplayMessage.folder?.specialUse === "\\Junk" ||
@@ -4518,13 +4682,13 @@ export default function OmniMailApp() {
 
                     {/* Privacy Banner for Tracking Protection */}
                     <div
-                      className={`p-3 border rounded-lg flex items-center justify-between text-xs transition-colors ${
+                      className={`p-3 border rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
                         isSenderTrusted
                           ? "bg-blue-50/80 border-blue-200 text-blue-900"
                           : "bg-amber-50/80 border-amber-200 text-amber-900"
                       }`}
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex min-w-56 flex-1 items-center gap-2">
                         {isSenderTrusted ? (
                           <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
                         ) : (
@@ -4548,7 +4712,7 @@ export default function OmniMailApp() {
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         {!loadRemoteImages ? (
                           <>
                             <button
@@ -5315,11 +5479,14 @@ export default function OmniMailApp() {
         )}
 
         {/* Account Settings Modal */}
+        <ShortcutsDialog open={isShortcutHelpOpen} onClose={() => setIsShortcutHelpOpen(false)} />
         {isAccountModalOpen && (
           <AccountModal
             accounts={accounts}
             initialTab={accountModalTab}
             currentUser={currentUser}
+            preferences={preferences}
+            onPreferencesChange={updatePreferences}
             onAccountDeleted={() => {
               setIsAccountModalOpen(false);
               setCurrentUser(null);
@@ -5378,8 +5545,13 @@ export default function OmniMailApp() {
                   ? (composerTargetMessage || quickReplyTargetMsg)?.accountId ||
                     selectedAccountId ||
                     activeAccounts[0]?.id
-                  : selectedAccountId || activeAccounts[0]?.id
+                  : activeAccounts.find((a) => a.id === preferences.defaultAccountId)?.id ||
+                    selectedAccountId ||
+                    activeAccounts[0]?.id
             }
+            undoSendSeconds={preferences.undoSendSeconds}
+            templates={preferences.templates}
+            onUndoSend={handleOpenDraft}
             replyToMessage={
               composerMode === "edit-scheduled" || composerMode === "draft"
                 ? null

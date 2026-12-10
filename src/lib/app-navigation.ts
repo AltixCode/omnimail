@@ -7,6 +7,7 @@ export type MailView =
   | "archive"
   | "spam"
   | "trash"
+  | "snoozed"
   | "folder";
 
 export type CalendarViewMode = "month" | "week" | "day" | "agenda";
@@ -212,6 +213,7 @@ export function parseAppUrl(
     junk: "spam",
     trash: "trash",
     bin: "trash",
+    snoozed: "snoozed",
   };
 
   if (viewSegment && validViews[viewSegment.toLowerCase()]) {

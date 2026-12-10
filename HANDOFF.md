@@ -294,3 +294,16 @@ seed re-run in the container: row is `syncActive = true` with 6 messages, and
 the container logged no `example.com` lines afterwards. `.test` is not
 offline (local test servers use it). Sending from the demo account still
 tries `smtp.example.com` and fails visibly.
+
+## Update (2026-12-10): preferences, snooze, unsubscribe, rich notifications
+
+- User preferences are stored on the server (`/api/settings/preferences`) and shared by web and mobile.
+- New-mail pushes carry sender, subject, a cleaned preview, account, unread badge and category.
+  Content: `src/lib/mail-notification.ts`. Delivery and mute rules: `src/lib/mail-push.ts`.
+- Junk, Trash, Sent, Drafts and Archive folders never notify.
+- Browser notifications use `public/sw.js` for their buttons. They need an open tab.
+- Six AI assist and translator tests fail locally: the default host `aiproxy.itsata.com`
+  has no DNS record (`ENOTFOUND`). Production sets `AI_PROXY_URL` to the internal proxy.
+
+Open, seen locally and not investigated: `MaxListenersExceededWarning` around `/api/events`,
+two 500s on `GET /api/messages?view=inbox`, `User.aiProxyToken` stored unencrypted.

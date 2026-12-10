@@ -5,6 +5,7 @@ import { parseSearchQuery } from "@/lib/search-query";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import scheduledEmailWorker from "@/server/scheduled-worker";
 import { messageAccountScope } from "@/lib/account-scope";
+import { viewFilter } from "@/lib/mail-views";
 
 export const dynamic = "force-dynamic";
 
@@ -71,56 +72,9 @@ export async function GET(req: NextRequest) {
 
     if (folderId) {
       where.folderId = folderId;
-    } else if (effectiveView === "starred") {
-      where.isStarred = true;
-    } else if (effectiveView === "sent") {
-      where.folder = {
-        OR: [
-          { specialUse: "\\Sent" },
-          { name: { contains: "Sent", mode: "insensitive" } },
-          { path: { contains: "Sent", mode: "insensitive" } },
-        ],
-      };
-    } else if (effectiveView === "trash") {
-      where.folder = {
-        OR: [
-          { specialUse: "\\Trash" },
-          { name: { contains: "Trash", mode: "insensitive" } },
-          { path: { contains: "Trash", mode: "insensitive" } },
-        ],
-      };
-    } else if (effectiveView === "spam") {
-      where.folder = {
-        OR: [
-          { specialUse: "\\Junk" },
-          { name: { contains: "Spam", mode: "insensitive" } },
-          { path: { contains: "Spam", mode: "insensitive" } },
-          { name: { contains: "Junk", mode: "insensitive" } },
-          { path: { contains: "Junk", mode: "insensitive" } },
-        ],
-      };
-    } else if (effectiveView === "archive") {
-      where.folder = {
-        OR: [
-          { specialUse: "\\Archive" },
-          { name: { contains: "Archive", mode: "insensitive" } },
-          { path: { contains: "Archive", mode: "insensitive" } },
-        ],
-      };
-    } else if (effectiveView === "drafts" || effectiveView === "draft") {
-      where.folder = {
-        OR: [
-          { specialUse: "\\Drafts" },
-          { name: { contains: "Draft", mode: "insensitive" } },
-          { path: { contains: "Draft", mode: "insensitive" } },
-        ],
-      };
-    } else if (effectiveView === "inbox") {
-      where.folder = {
-        OR: [{ specialUse: "\\Inbox" }, { path: "INBOX" }, { name: "INBOX" }],
-      };
-    } else if (effectiveView === "all") {
-      // In all view, search across all messages without folder restrictions
+    } else {
+      // Kept inside AND so a view's own OR never collides with search clauses.
+      andConditions.push(viewFilter(effectiveView));
     }
 
     if (unreadOnly || parsed?.isRead === false) {
@@ -287,6 +241,7 @@ export async function GET(req: NextRequest) {
           isRead: true,
           isStarred: true,
           hasAttachments: true,
+          snoozedUntil: true,
           account: {
             select: {
               label: true,

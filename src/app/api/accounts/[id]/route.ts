@@ -67,7 +67,18 @@ export async function PATCH(
 
     const body = await req.json();
 
+    const signature =
+      body.signature === undefined ? undefined : String(body.signature ?? "").slice(0, 5000) || null;
+    // A signature edit has nothing to do with the connection: no restart, no
+    // clearing of the account's sync status.
+    if (signature !== undefined && Object.keys(body).length === 1) {
+      await prisma.mailAccount.update({ where: { id }, data: { signature } });
+      eventBus.broadcast("accounts-changed", { userId: user.id, accountId: id, change: "updated" });
+      return NextResponse.json({ success: true });
+    }
+
     const dataToUpdate: any = {};
+    if (signature !== undefined) dataToUpdate.signature = signature;
     if (body.label !== undefined) dataToUpdate.label = body.label;
     if (body.emailAddress !== undefined)
       dataToUpdate.emailAddress = body.emailAddress;

@@ -20,6 +20,7 @@ model User {
   aiProxyToken   String?           // Custom API token
   aiModel        String?           // Custom model (e.g. gemini-flash-lite, gpt-4o-mini, etc.)
   targetLanguage String?           @default("English")
+  preferences    String?           // JSON, see src/lib/preferences.ts
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   accounts       MailAccount[]
@@ -47,6 +48,7 @@ model MailAccount {
   caldavUrl      String?
   caldavUser     String?
   caldavPassEnc  String?
+  signature                 String?        // plain text, appended by the composer
   syncActive                Boolean        @default(true)
   calendarSyncActive        Boolean        @default(true)
   syncIntervalMinutes       Int            @default(5)
@@ -109,6 +111,7 @@ model Message {
   isStarred      Boolean       @default(false)
   hasAttachments Boolean       @default(false)
   rawHeaders     String?       // JSON stringified headers
+  snoozedUntil   DateTime?     // hidden from the inbox until then
   createdAt      DateTime      @default(now())
   account        MailAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
   folder         Folder        @relation(fields: [folderId], references: [id], onDelete: Cascade)
@@ -122,6 +125,7 @@ model Message {
   @@index([threadId])
   @@index([isRead])
   @@index([isStarred])
+  @@index([snoozedUntil])
 }
 
 model Attachment {

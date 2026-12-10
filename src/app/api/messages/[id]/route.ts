@@ -9,6 +9,7 @@ import {
 } from "@/lib/calendar-invite";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { deduplicateThreadMessages } from "@/lib/message-deduplication";
+import { parseListUnsubscribe } from "@/lib/list-unsubscribe";
 
 export const dynamic = "force-dynamic";
 
@@ -201,7 +202,10 @@ export async function GET(
       };
     };
 
-    const enrichedMessage = await enrichMessageWithInvite(message);
+    const enrichedMessage = {
+      ...(await enrichMessageWithInvite(message)),
+      unsubscribe: parseListUnsubscribe(message.rawHeaders),
+    };
     const enrichedThread = await Promise.all(
       threadMessages.map(enrichMessageWithInvite),
     );

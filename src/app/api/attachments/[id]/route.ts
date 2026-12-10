@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/db";
-import { ImapFlow } from "imapflow";
-import { simpleParser } from "mailparser";
-import { decryptSecret } from "@/lib/crypto";
+import { loadAttachmentBase64 } from "@/server/attachment-content";
 import { getOrCreateDefaultUser } from "@/lib/user";
 
 export const dynamic = "force-dynamic";
@@ -34,69 +32,7 @@ export async function GET(
       );
     }
 
-    let base64Data = attachment.dataBase64;
-
-    // If attachment data is not cached in DB, fetch on-demand from the mail server!
-    if (!base64Data && attachment.message && attachment.message.account) {
-      const msg = attachment.message;
-      const account = msg.account;
-      const folderPath = msg.folder?.path || "INBOX";
-
-      try {
-        let password = decryptSecret(account.imapPassEnc);
-        if (account.imapHost.includes("gmail.com") && password) {
-          const clean = password.replace(/\s+/g, "");
-          if (clean.length === 16) password = clean;
-        }
-
-        const client = new ImapFlow({
-          host: account.imapHost,
-          port: account.imapPort,
-          secure: account.imapSecure,
-          auth: {
-            user: account.imapUser,
-            pass: password,
-          },
-          logger: false,
-        });
-
-        client.on("error", () => {});
-
-        await client.connect();
-        const lock = await client.getMailboxLock(folderPath);
-        try {
-          const download = await client.download(String(msg.uid), undefined, {
-            uid: true,
-          });
-          if (download && download.content) {
-            const parsed = await simpleParser(download.content);
-            const foundAtt = parsed.attachments.find(
-              (att) =>
-                att.filename === attachment.filename ||
-                att.cid === attachment.contentId,
-            );
-            if (foundAtt && foundAtt.content) {
-              base64Data = foundAtt.content.toString("base64");
-              // Cache in database so subsequent downloads are instant
-              await prisma.attachment
-                .update({
-                  where: { id },
-                  data: { dataBase64: base64Data },
-                })
-                .catch(() => {});
-            }
-          }
-        } finally {
-          lock.release();
-          await client.logout();
-        }
-      } catch (imapErr) {
-        console.error(
-          `Failed to on-demand fetch attachment ${id} from IMAP:`,
-          imapErr,
-        );
-      }
-    }
+    const base64Data = await loadAttachmentBase64(attachment);
 
     if (!base64Data) {
       return NextResponse.json(

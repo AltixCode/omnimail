@@ -1,3 +1,4 @@
+import prisma from "@/lib/db";
 import { NextRequest, NextResponse } from "next/server";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import scheduledEmailWorker from "@/server/scheduled-worker";
@@ -124,6 +125,17 @@ export async function DELETE(
     const user = await getOrCreateDefaultUser(req);
     const { id } = await params;
     const cleanId = id.startsWith("sched_") ? id.slice(6) : id;
+
+    const row = await prisma.scheduledEmail.findFirst({
+      where: { id: cleanId, userId: user.id },
+      select: { status: true },
+    });
+    if (row?.status === "sending" || row?.status === "sent") {
+      return NextResponse.json(
+        { error: "Too late to cancel: the email has already gone out." },
+        { status: 409 },
+      );
+    }
 
     await scheduledEmailWorker.deleteScheduledEmail(cleanId, user.id);
 

@@ -1,3 +1,4 @@
+import { resolveAttachments } from "@/server/attachment-content";
 import { NextRequest, NextResponse } from "next/server";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { saveDraft, deleteDraft } from "@/lib/drafts";
@@ -42,7 +43,7 @@ export async function POST(req: NextRequest) {
       inReplyTo,
       references,
       threadId,
-      attachments,
+      attachments: await resolveAttachments(user.id, attachments),
     });
 
     return NextResponse.json({

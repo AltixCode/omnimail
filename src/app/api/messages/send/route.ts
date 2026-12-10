@@ -9,6 +9,7 @@ import { deleteDraft } from "@/lib/drafts";
 import { cleanRedundantListMarkers } from "@/lib/paste-handler";
 import { runIdempotentSend, SendInProgressError } from "@/server/send-guard";
 import { logActivity } from "@/lib/activity-log";
+import { AttachmentUnavailableError, resolveAttachments } from "@/server/attachment-content";
 
 export const dynamic = "force-dynamic";
 
@@ -27,9 +28,10 @@ export async function POST(req: NextRequest) {
       inReplyTo,
       references,
       threadId,
-      attachments,
+      attachments: rawAttachments,
       scheduledAt,
       timezone,
+      delaySeconds,
       draftId,
       clientSendId,
       origin,
@@ -85,6 +87,48 @@ export async function POST(req: NextRequest) {
       : undefined;
 
     const finalHtml = bodyHtml ? cleanRedundantListMarkers(bodyHtml) : bodyHtml;
+
+    const attachments = await resolveAttachments(user.id, rawAttachments);
+
+    // "Undo send": hold the email briefly in the scheduled queue. The worker
+    // sends it even if the app is closed; undo turns it back into a draft.
+    const delay = Math.min(60, Math.max(0, Math.floor(Number(delaySeconds) || 0)));
+    if (!scheduledAt && delay > 0) {
+      const queue = async () => {
+        const held = await scheduledEmailWorker.createScheduledEmail({
+          userId: user.id,
+          accountId,
+          to: toArray,
+          cc: ccArray,
+          bcc: bccArray,
+          subject,
+          bodyText,
+          bodyHtml: finalHtml,
+          inReplyTo,
+          references,
+          threadId,
+          scheduledAt: new Date(Date.now() + delay * 1000),
+          timezone: timezone || resolveEffectiveTimezone(user),
+          attachments,
+        });
+        scheduledEmailWorker.scheduleNextPreciseTimer().catch(() => {});
+        return { success: true as const, scheduledId: held.id, scheduledAt: held.scheduledAt.toISOString() };
+      };
+      let held = await runIdempotentSend(user.id, idempotencyKey && `hold:${idempotencyKey}`, queue);
+      // The same key after an undo means "send it again", not "already queued".
+      if (held.duplicate && !(await prisma.scheduledEmail.count({ where: { id: held.result.scheduledId } }))) {
+        held = { duplicate: false, result: await queue() };
+      }
+      if (!held.duplicate) recordSentContacts(user.id, [...toArray, ...(ccArray || []), ...(bccArray || [])]);
+      if (draftId) await deleteDraft(user.id, draftId).catch(() => {});
+      return NextResponse.json({
+        success: true,
+        undoable: true,
+        scheduledId: held.result.scheduledId,
+        scheduledAt: held.result.scheduledAt,
+        undoSeconds: delay,
+      });
+    }
 
     // Check if this email is requested to be scheduled
     if (scheduledAt) {
@@ -218,6 +262,9 @@ export async function POST(req: NextRequest) {
   } catch (error: any) {
     if (error?.status === 401) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    if (error instanceof AttachmentUnavailableError) {
+      return NextResponse.json({ error: error.message, retryable: false }, { status: 400 });
     }
     console.error("Error sending message via API:", error);
     return NextResponse.json({ error: error.message, retryable: true }, { status: 500 });

@@ -2,6 +2,7 @@ import prisma from "@/lib/db";
 import { sendEmail } from "./smtp-dispatcher";
 import eventBus from "./event-bus";
 import { logActivity } from "@/lib/activity-log";
+import { wakeSnoozedMessages } from "./snooze";
 
 /** Backoff for automatic retries of a scheduled send that failed temporarily. */
 export const SCHEDULED_RETRY_DELAYS_MIN = [1, 5, 15];
@@ -119,6 +120,7 @@ export class ScheduledEmailWorker {
 
     try {
       const now = new Date();
+      await wakeSnoozedMessages(now).catch((err) => console.warn("[Snooze] wake failed:", err));
 
       // Find all pending emails whose scheduled time has arrived (scheduledAt <= now)
       const dueEmails = await prisma.scheduledEmail.findMany({

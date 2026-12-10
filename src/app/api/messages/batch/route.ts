@@ -3,6 +3,8 @@ import prisma from "@/lib/db";
 import eventBus from "@/server/event-bus";
 import { imapWorkerPool } from "@/server/imap-worker";
 import { getOrCreateDefaultUser } from "@/lib/user";
+import { messageAccountScope } from "@/lib/account-scope";
+import { viewFilter } from "@/lib/mail-views";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +18,12 @@ type BatchAction =
   | "inbox"
   | "spam"
   | "delete"
-  | "move";
+  | "move"
+  | "snooze"
+  | "unsnooze";
+
+/** Upper bound for one "whole view" action. */
+const MAX_VIEW_BATCH = 5000;
 
 export async function POST(req: NextRequest) {
   try {
@@ -29,6 +36,35 @@ export async function POST(req: NextRequest) {
       targetFolderId?: string;
     };
     const destFolderId = folderId || targetFolderId;
+
+    // "Mark all read" and "Empty trash/spam" name a view instead of ids.
+    const { view, accountId } = body as { view?: string; accountId?: string };
+    if (!messageIds && view) {
+      const allowed =
+        (action === "mark-read" && ["inbox", "archive", "spam", "trash", "all"].includes(view)) ||
+        (action === "delete" && ["trash", "spam"].includes(view));
+      if (!allowed) {
+        return NextResponse.json({ error: `Cannot ${action} everything in '${view}'` }, { status: 400 });
+      }
+      const matches = await prisma.message.findMany({
+        where: {
+          ...messageAccountScope(user.id, accountId),
+          AND: [viewFilter(view), action === "mark-read" ? { isRead: false } : {}],
+        },
+        select: { id: true },
+        take: MAX_VIEW_BATCH,
+      });
+      if (matches.length === 0) return NextResponse.json({ success: true, count: 0 });
+      messageIds = matches.map((m) => m.id);
+    }
+
+    const until = action === "snooze" ? new Date((body as { until?: string }).until ?? "") : null;
+    if (until) {
+      const ahead = until.getTime() - Date.now();
+      if (!(ahead > 0 && ahead < 366 * 24 * 3600 * 1000)) {
+        return NextResponse.json({ error: "Pick a snooze time within the next year" }, { status: 400 });
+      }
+    }
 
     if (!Array.isArray(messageIds) || messageIds.length === 0) {
       return NextResponse.json(
@@ -50,6 +86,8 @@ export async function POST(req: NextRequest) {
         "spam",
         "delete",
         "move",
+        "snooze",
+        "unsnooze",
       ].includes(action)
     ) {
       return NextResponse.json(
@@ -688,6 +726,18 @@ export async function POST(req: NextRequest) {
             );
           }
         }
+        break;
+      }
+
+      case "snooze":
+      case "unsnooze": {
+        await prisma.message.updateMany({
+          where: { id: { in: messageIds } },
+          data: { snoozedUntil: until },
+        });
+        messages.forEach((m) => {
+          eventBus.broadcast("message-updated", { id: m.id, folderId: m.folderId });
+        });
         break;
       }
 

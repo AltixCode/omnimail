@@ -215,6 +215,47 @@ export function PreferencesPanel({ preferences, onChange, accounts, onAccountsCh
         </Row>
       </Section>
 
+      <Section title="Notifications">
+        <Row label="Notify me about new mail" hint="Phones and open browser tabs.">
+          <Toggle checked={p.notifications} onChange={(notifications) => onChange({ notifications })} />
+        </Row>
+        {p.notifications && (
+          <>
+            <Row label="Show in the notification">
+              <Choice
+                value={p.notificationPreview}
+                options={[["full", "Sender, subject and preview"], ["subject", "Sender and subject"], ["none", "Nothing about the email"]]}
+                onChange={(notificationPreview) => onChange({ notificationPreview })}
+              />
+            </Row>
+            <Row label="Quick action button">
+              <Choice
+                value={p.notificationAction}
+                options={[["archive", "Archive"], ["trash", "Delete"]]}
+                onChange={(notificationAction) => onChange({ notificationAction })}
+              />
+            </Row>
+            <Row label="Play a sound">
+              <Toggle checked={p.notificationSound} onChange={(notificationSound) => onChange({ notificationSound })} />
+            </Row>
+            {accounts.map((account) => (
+              <Row key={account.id} label={account.label} hint={account.emailAddress}>
+                <Toggle
+                  checked={!p.mutedAccountIds.includes(account.id)}
+                  onChange={(on) =>
+                    onChange({
+                      mutedAccountIds: on
+                        ? p.mutedAccountIds.filter((id) => id !== account.id)
+                        : [...p.mutedAccountIds, account.id],
+                    })
+                  }
+                />
+              </Row>
+            ))}
+          </>
+        )}
+      </Section>
+
       <Section title="Reading">
         <Row label="Mark mail as read when opened">
           <Toggle checked={p.markReadOnOpen} onChange={(markReadOnOpen) => onChange({ markReadOnOpen })} />

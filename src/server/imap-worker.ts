@@ -3,7 +3,8 @@ import { isOfflineDemoHost } from "@/lib/offline-demo-host";
 import { simpleParser, ParsedMail } from "mailparser";
 import prisma from "@/lib/db";
 import { createImapClient, type ImapAccountConfig } from "./imap-client";
-import { sendPushNotificationToUser } from "@/lib/push-notifications";
+import { notifyNewMail } from "@/lib/mail-push";
+import { previewText } from "@/lib/mail-notification";
 import { isKnownMessageIdentity } from "@/lib/message-deduplication";
 import { logActivity } from "@/lib/activity-log";
 import eventBus from "./event-bus";
@@ -523,6 +524,7 @@ class ImapWorkerPool {
                       subject: newMessage.subject,
                       date: newMessage.date.toISOString(),
                       snippet: newMessage.snippet,
+                      preview: previewText(newMessage.bodyText, newMessage.bodyHtml),
                       hasAttachments: newMessage.hasAttachments,
                       isRead: newMessage.isRead,
                       isStarred: newMessage.isStarred,
@@ -538,19 +540,22 @@ class ImapWorkerPool {
                   });
 
                   if (!isBackfill && (await this.isSyncEnabled(account.id))) {
-                    sendPushNotificationToUser(account.userId, {
-                      title:
-                        newMessage.fromName ||
-                        newMessage.fromAddress ||
-                        "New Email",
-                      body: newMessage.subject || "No subject",
-                      data: {
-                        type: "new_email",
+                    notifyNewMail(
+                      account.userId,
+                      {
                         messageId: newMessage.id,
                         accountId: account.id,
                         folderId,
+                        accountEmail: account.emailAddress,
+                        fromName: newMessage.fromName,
+                        fromAddress: newMessage.fromAddress,
+                        subject: newMessage.subject,
+                        bodyText: newMessage.bodyText,
+                        bodyHtml: newMessage.bodyHtml,
+                        hasAttachments: newMessage.hasAttachments,
                       },
-                    }).catch((pushErr) =>
+                      { specialUse, path: mbox.path },
+                    ).catch((pushErr) =>
                       console.error("Error dispatching mobile push:", pushErr),
                     );
                   }

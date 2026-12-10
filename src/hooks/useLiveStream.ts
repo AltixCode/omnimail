@@ -3,8 +3,11 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import {
   buildNotificationUrl,
+  parseNotificationTarget,
   type NotificationTarget,
 } from "@/lib/notification-navigation";
+import { shouldNotifyFolder } from "@/lib/mail-notification";
+import type { Preferences } from "@/lib/preferences";
 
 export interface StreamPayload {
   type:
@@ -33,6 +36,7 @@ interface UseLiveStreamOptions {
   onAccountsChanged?: (data: any) => void;
   onNotificationClick?: (target: NotificationTarget) => void;
   enableSound?: boolean;
+  preferences?: Preferences;
 }
 
 // Synthesize a gentle notification chime using Web Audio API
@@ -106,12 +110,18 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
     if (Notification.permission !== "granted") return;
 
     try {
-      const title = showPreview
-        ? `New email from ${message.fromName || message.fromAddress}`
-        : "New email received";
-      const body = showPreview
-        ? `${message.subject || "No subject"}\n${message.snippet || ""}`.trim()
-        : "You have received a new message in OmniMail.";
+      const prefs = optionsRef.current.preferences;
+      const level = showPreview ? (prefs?.notificationPreview ?? "full") : "none";
+      const sender = message.fromName || message.fromAddress || "Unknown sender";
+      const subject = message.subject || "(No subject)";
+      const preview = message.preview || "";
+      const title = level === "none" ? "New email" : sender;
+      const body =
+        level === "none"
+          ? "Open OmniMail to read it."
+          : level === "full" && preview
+            ? `${subject}\n${message.hasAttachments ? "📎 " : ""}${preview}`
+            : subject;
       const target: NotificationTarget = {
         type: "email",
         messageId: message.id,
@@ -121,7 +131,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
 
       const notifUrl = buildNotificationUrl(target, window.location.href);
 
-      const notif = new Notification(title, {
+      const options = {
         body,
         icon: "/icon.svg",
         tag: `email-${message.id || Date.now()}`,
@@ -129,20 +139,56 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
           ...target,
           url: notifUrl,
         },
-      });
-
-      notif.onclick = () => {
-        window.history.pushState({}, "", notifUrl);
-        optionsRef.current.onNotificationClick?.(target);
-        window.focus();
-        notif.close();
       };
+
+      const showPlain = () => {
+        const notif = new Notification(title, options);
+        notif.onclick = () => {
+          window.history.pushState({}, "", notifUrl);
+          optionsRef.current.onNotificationClick?.(target);
+          window.focus();
+          notif.close();
+        };
+      };
+
+      // Action buttons are only possible through a service worker.
+      if (!("serviceWorker" in navigator)) return showPlain();
+      const quickAction =
+        prefs?.notificationAction === "trash"
+          ? { action: "trash", title: "Delete" }
+          : { action: "archive", title: "Archive" };
+      navigator.serviceWorker
+        .register("/sw.js")
+        .then(() => navigator.serviceWorker.ready)
+        .then((registration) =>
+          registration.showNotification(title, {
+            ...options,
+            actions: [{ action: "mark-read", title: "Mark as read" }, quickAction],
+          } as NotificationOptions),
+        )
+        .catch(showPlain);
     } catch (e) {
       console.warn("Could not display notification:", e);
     }
   }, []);
 
   const notifiedMessageIdsRef = useRef<Set<string>>(new Set());
+
+  // A clicked service-worker notification asks the open tab to show the message.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type !== "notification-open" || typeof event.data.url !== "string") return;
+      const url = new URL(event.data.url, window.location.origin);
+      if (url.origin !== window.location.origin) return;
+      const target = parseNotificationTarget(url.href);
+      if (!target) return;
+      window.history.pushState({}, "", url.href);
+      optionsRef.current.onNotificationClick?.(target);
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
 
   useEffect(() => {
     let reconnectTimer: NodeJS.Timeout;
@@ -184,7 +230,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
               const isOld = msgDate > 0 && Date.now() - msgDate > 10 * 60 * 1000;
 
               // Only play chime and show notification for genuine NEW, UNREAD, INBOUND, RECENT messages
-              const shouldNotify = !isOutbound && !isBackfill && !isRead && !isOld;
+              const prefs = optionsRef.current.preferences;
+              const wanted =
+                prefs?.notifications !== false &&
+                !prefs?.mutedAccountIds.includes(msg?.accountId) &&
+                shouldNotifyFolder(msg?.folder?.specialUse, msg?.folder?.name || "");
+              const shouldNotify = wanted && !isOutbound && !isBackfill && !isRead && !isOld;
 
               if (shouldNotify && msg) {
                 const msgId = msg.id || `${msg.uid}-${msgDate}`;
@@ -199,7 +250,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
                     typeof window !== "undefined"
                       ? localStorage.getItem("omnimail_sound_enabled") !== "false"
                       : true;
-                  if (optionsRef.current.enableSound !== false && soundPref) {
+                  if (optionsRef.current.enableSound !== false && soundPref && prefs?.notificationSound !== false) {
                     playChime();
                   }
                   const previewPref =

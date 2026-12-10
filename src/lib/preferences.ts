@@ -30,6 +30,13 @@ export interface Preferences {
   defaultAccountId: string | null;
   keyboardShortcuts: boolean;
   templates: MailTemplate[];
+  notifications: boolean;
+  /** "full" shows sender, subject and a preview; "none" shows no mail content. */
+  notificationPreview: "full" | "subject" | "none";
+  notificationSound: boolean;
+  /** The one-tap button next to "Mark as read" and "Reply". */
+  notificationAction: "archive" | "trash";
+  mutedAccountIds: string[];
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -46,6 +53,11 @@ export const DEFAULT_PREFERENCES: Preferences = {
   defaultAccountId: null,
   keyboardShortcuts: true,
   templates: [],
+  notifications: true,
+  notificationPreview: "full",
+  notificationSound: true,
+  notificationAction: "archive",
+  mutedAccountIds: [],
 };
 
 const oneOf =
@@ -55,7 +67,7 @@ const oneOf =
 
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 
-const VALID: { [K in Exclude<keyof Preferences, "templates">]: (v: unknown) => v is Preferences[K] } = {
+const VALID: { [K in Exclude<keyof Preferences, "templates" | "mutedAccountIds">]: (v: unknown) => v is Preferences[K] } = {
   theme: oneOf("system", "light", "dark"),
   density: oneOf("comfortable", "compact"),
   previewLines: oneOf(0, 1, 2),
@@ -68,6 +80,10 @@ const VALID: { [K in Exclude<keyof Preferences, "templates">]: (v: unknown) => v
   defaultReplyAll: isBoolean,
   defaultAccountId: (v): v is string | null => v === null || (typeof v === "string" && v.length <= 100),
   keyboardShortcuts: isBoolean,
+  notifications: isBoolean,
+  notificationPreview: oneOf("full", "subject", "none"),
+  notificationSound: isBoolean,
+  notificationAction: oneOf("archive", "trash"),
 };
 
 function cleanTemplates(value: unknown[]): MailTemplate[] {
@@ -92,6 +108,12 @@ export function mergePreferences(current: Preferences, patch: unknown): Preferen
     if (value !== undefined && VALID[key](value)) Object.assign(next, { [key]: value });
   }
   if (Array.isArray(input.templates)) next.templates = cleanTemplates(input.templates);
+  if (Array.isArray(input.mutedAccountIds)) {
+    const ids = input.mutedAccountIds.filter(
+      (id): id is string => typeof id === "string" && id.length > 0 && id.length <= 100,
+    );
+    next.mutedAccountIds = [...new Set(ids)].slice(0, 100);
+  }
   return next;
 }
 

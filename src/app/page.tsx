@@ -1685,6 +1685,7 @@ export default function OmniMailApp() {
         }
       },
       onNotificationClick: openNotificationTarget,
+      preferences,
     });
 
   useEffect(() => {

@@ -7,6 +7,11 @@ export interface PushNotificationPayload {
   sound?: string | null;
   badge?: number;
   channelId?: string;
+  subtitle?: string;
+  categoryId?: string;
+  threadId?: string;
+  collapseId?: string;
+  tag?: string;
 }
 
 export interface RegisterDeviceParams {
@@ -90,7 +95,7 @@ export async function getUserDeviceTokens(userId: string) {
  */
 export async function sendPushNotificationToUser(
   userId: string,
-  payload: PushNotificationPayload
+  payload: PushNotificationPayload | ((platform: string) => PushNotificationPayload)
 ) {
   try {
     const devices = await prisma.devicePushToken.findMany({
@@ -101,20 +106,17 @@ export async function sendPushNotificationToUser(
       return { success: true, sent: 0, removed: 0 };
     }
 
-    const messages = devices.map((d) => ({
-      to: d.token,
-      sound: payload.sound ?? "default",
-      title: payload.title,
-      body: payload.body,
-      badge: payload.badge,
-      priority: "high",
-      channelId: payload.channelId || "default",
-      categoryId: "email_actions",
-      data: {
-        ...(payload.data || {}),
-        _contentAvailable: true, // iOS/Android background wake-up flag
-      },
-    }));
+    const messages = devices.map((d) => {
+      const content = typeof payload === "function" ? payload(d.platform) : payload;
+      return {
+        priority: "high",
+        categoryId: "email_actions",
+        ...content,
+        to: d.token,
+        sound: content.sound === undefined ? "default" : content.sound,
+        channelId: content.channelId || "default",
+      };
+    });
 
     // Expo supports batch sending up to 100 messages per chunk
     const chunks: typeof messages[] = [];

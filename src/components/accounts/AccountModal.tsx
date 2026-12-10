@@ -1108,7 +1108,7 @@ export function AccountModal({
         </div>
 
         {/* Tab Switcher */}
-        <div className="flex border-b border-slate-200 bg-slate-50 px-6 pt-2 overflow-x-auto scrollbar-none">
+        <div className="flex shrink-0 whitespace-nowrap border-b border-slate-200 bg-slate-50 px-6 pt-2 overflow-x-auto scrollbar-none">
           <button
             onClick={() => setActiveTab("preferences")}
             className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors ${

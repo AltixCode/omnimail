@@ -1159,8 +1159,8 @@ export default function OmniMailApp() {
 
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST" });
-    setCurrentUser(null);
-    checkAuth();
+    // Mail, accounts and search live in state: start the next session clean.
+    window.location.reload();
   };
 
   // Debounce search
@@ -2505,7 +2505,7 @@ export default function OmniMailApp() {
   }
 
   if (!currentUser) {
-    return <AuthScreen isSetup={setupRequired} oidcEnabled={oidcEnabled} onSuccess={() => checkAuth()} />;
+    return <AuthScreen isSetup={setupRequired} oidcEnabled={oidcEnabled} onSuccess={() => window.location.reload()} />;
   }
 
   return (
@@ -5494,11 +5494,7 @@ export default function OmniMailApp() {
             currentUser={currentUser}
             preferences={preferences}
             onPreferencesChange={updatePreferences}
-            onAccountDeleted={() => {
-              setIsAccountModalOpen(false);
-              setCurrentUser(null);
-              checkAuth();
-            }}
+            onAccountDeleted={() => window.location.reload()}
             onClose={() => setIsAccountModalOpen(false)}
             onRefresh={() => {
               loadAccountsAndFolders();

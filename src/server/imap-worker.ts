@@ -17,9 +17,15 @@ interface ActiveWorker {
   pollingTimer?: NodeJS.Timeout;
 }
 
+export interface SyncResult {
+  success: boolean;
+  newCount: number;
+  error?: string;
+}
+
 class ImapWorkerPool {
   private workers: Map<string, ActiveWorker> = new Map();
-  private syncingAccounts: Set<string> = new Set();
+  private inFlightSyncs: Map<string, Promise<SyncResult>> = new Map();
   private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
 
   /** True while sync is enabled for the account; read fresh from the database. */
@@ -50,17 +56,23 @@ class ImapWorkerPool {
     return createImapClient(account);
   }
 
-  /**
-   * Syncs all folders and new messages for an account
-   */
-  async syncAccount(
-    accountId: string,
-  ): Promise<{ success: boolean; newCount: number; error?: string }> {
-    if (this.syncingAccounts.has(accountId)) {
-      return { success: true, newCount: 0 };
-    }
+  isSyncing(accountId: string): boolean {
+    return this.inFlightSyncs.has(accountId);
+  }
 
-    this.syncingAccounts.add(accountId);
+  /**
+   * Syncs all folders and new messages for an account. A call made while a sync
+   * is already running joins that run, so no caller is told "done" early.
+   */
+  syncAccount(accountId: string): Promise<SyncResult> {
+    const running = this.inFlightSyncs.get(accountId);
+    if (running) return running;
+    const run = this.runSync(accountId).finally(() => this.inFlightSyncs.delete(accountId));
+    this.inFlightSyncs.set(accountId, run);
+    return run;
+  }
+
+  private async runSync(accountId: string): Promise<SyncResult> {
     eventBus.broadcast("sync-status", { accountId, status: "syncing" });
 
     try {
@@ -69,7 +81,6 @@ class ImapWorkerPool {
       });
 
       if (!account || !account.syncActive) {
-        this.syncingAccounts.delete(accountId);
         eventBus.broadcast("sync-status", { accountId, status: "idle" });
         return {
           success: false,
@@ -81,7 +92,6 @@ class ImapWorkerPool {
       // Seeded demo accounts live on reserved example domains: show their
       // stored mail, never dial a server that cannot exist.
       if (isOfflineDemoHost(account.imapHost)) {
-        this.syncingAccounts.delete(accountId);
         eventBus.broadcast("sync-status", { accountId, status: "idle" });
         return { success: true, newCount: 0 };
       }
@@ -674,8 +684,6 @@ class ImapWorkerPool {
         error: errorMsg,
       });
       return { success: false, newCount: 0, error: errorMsg };
-    } finally {
-      this.syncingAccounts.delete(accountId);
     }
   }
 

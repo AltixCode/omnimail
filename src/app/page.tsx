@@ -1776,7 +1776,7 @@ export default function OmniMailApp() {
         label: "Sync",
         loading: "Syncing mail…",
         run: () =>
-          postJson<{ results?: Array<{ label: string; mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
+          postJson<{ pending?: boolean; results?: Array<{ label: string; mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
             "/api/sync",
             { accountId: selectedAccountId || undefined },
           ),
@@ -1789,6 +1789,7 @@ export default function OmniMailApp() {
             });
             return null;
           }
+          if (data.pending) return "Still syncing. New mail appears as it arrives.";
           const fresh = (data.results || []).reduce((n, r) => n + (r.mail?.newCount || 0), 0);
           return fresh > 0 ? `Synced · ${fresh} new message${fresh === 1 ? "" : "s"}` : "Mail is up to date";
         },

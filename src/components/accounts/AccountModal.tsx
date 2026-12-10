@@ -715,7 +715,7 @@ export function AccountModal({
         loading: "Syncing…",
         accountId: accId,
         run: async () => {
-          const data = await postJson<{ results?: Array<{ mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
+          const data = await postJson<{ results?: Array<{ pending?: boolean; mail?: { success?: boolean; error?: string; newCount?: number } | null }> }>(
             "/api/sync",
             { accountId: accId },
           );
@@ -725,6 +725,7 @@ export function AccountModal({
           return r;
         },
         success: (r) => {
+          if (r.pending) return "Still syncing. New mail appears as it arrives.";
           const n = r.mail?.newCount ?? 0;
           return n > 0 ? `Synced · ${n} new message${n === 1 ? "" : "s"}` : "Mail is up to date";
         },

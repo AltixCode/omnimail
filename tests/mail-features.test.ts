@@ -13,6 +13,8 @@ import * as listRoute from "../src/app/api/messages/route";
 import * as detailRoute from "../src/app/api/messages/[id]/route";
 import * as accountRoute from "../src/app/api/accounts/[id]/route";
 import { wakeSnoozedMessages } from "../src/server/snooze";
+import * as syncRoute from "../src/app/api/sync/route";
+import caldavWorker from "../src/server/caldav-worker";
 
 const FOLDERS = [
   { name: "INBOX", path: "INBOX", specialUse: "\\Inbox" },
@@ -258,6 +260,18 @@ test("delete without an explicit permanent flag moves to Trash; permanent really
 
     await call({ action: "delete", messageIds: [purged.id], permanent: true });
     assert.equal(await prisma.message.findUnique({ where: { id: purged.id } }), null);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("sync status also reports a calendar sync that is still running", async (t) => {
+  const { fx, req } = await setup("calstatus");
+  try {
+    const status = async () => (await (await syncRoute.GET(req(`/api/sync?accountId=${fx.account.id}`))).json()).syncing;
+    assert.equal(await status(), false);
+    t.mock.method(caldavWorker, "isSyncing", (id: string) => id === fx.account.id);
+    assert.equal(await status(), true);
   } finally {
     await fx.cleanup();
   }

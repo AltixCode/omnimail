@@ -35,7 +35,10 @@ export async function GET(req: NextRequest) {
       where: { userId: user.id, syncActive: true, ...(accountId ? { id: accountId } : {}) },
       select: { id: true, label: true, lastSyncAt: true, syncStatus: true, lastError: true },
     });
-    const rows = accounts.map((a) => ({ ...a, syncing: imapWorkerPool.isSyncing(a.id) }));
+    const rows = accounts.map((a) => ({
+      ...a,
+      syncing: imapWorkerPool.isSyncing(a.id) || caldavWorker.isSyncing(a.id),
+    }));
     return NextResponse.json({ syncing: rows.some((a) => a.syncing), accounts: rows });
   } catch (error) {
     return errorResponse(error);

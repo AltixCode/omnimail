@@ -273,6 +273,10 @@ export class CaldavWorker {
     }
   }
 
+  isSyncing(accountId: string): boolean {
+    return this.syncingAccounts.has(accountId);
+  }
+
   /**
    * Syncs calendars and events for an account with CalDAV configured (deduplicated per account)
    */

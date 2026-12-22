@@ -307,3 +307,7 @@ tries `smtp.example.com` and fails visibly.
 
 Open, seen locally and not investigated: `MaxListenersExceededWarning` around `/api/events`,
 two 500s on `GET /api/messages?view=inbox`, `User.aiProxyToken` stored unencrypted.
+
+## Update (2026-12-22): conversation threading
+
+`threadId` was the direct parent (In-Reply-To), so a reply to a reply left the conversation. New mail is now filed under the References root, and the message API walks Message-ID / threadId / References links, which also joins rows stored the old way (no backfill). The inbox list is still one row per mail. Tests: `tests/thread.test.ts`.

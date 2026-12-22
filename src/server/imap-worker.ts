@@ -1,3 +1,4 @@
+import { threadRootId } from "../lib/thread";
 import { ImapFlow } from "imapflow";
 import { isOfflineDemoHost } from "@/lib/offline-demo-host";
 import { simpleParser, ParsedMail } from "mailparser";
@@ -459,7 +460,7 @@ class ImapWorkerPool {
                       uid,
                       gmailMessageId,
                       messageId: parsed.messageId || null,
-                      threadId: parsed.inReplyTo || parsed.messageId || null,
+                      threadId: threadRootId(parsed),
                       fromAddress,
                       fromName,
                       toAddresses,

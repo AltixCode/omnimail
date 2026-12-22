@@ -9,6 +9,7 @@ import {
 } from "@/lib/calendar-invite";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { deduplicateThreadMessages } from "@/lib/message-deduplication";
+import { connectedThread, threadLinkIds } from "@/lib/thread";
 import { parseListUnsubscribe } from "@/lib/list-unsubscribe";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +21,12 @@ const ATTACHMENT_META = {
   contentType: true,
   size: true,
   contentId: true,
+} as const;
+const MAX_THREAD_CANDIDATES = 200;
+const THREAD_INCLUDE = {
+  account: { select: { id: true, userId: true, label: true, emailAddress: true } },
+  folder: { select: { id: true, name: true, path: true, specialUse: true } },
+  attachments: { select: ATTACHMENT_META },
 } as const;
 
 export async function GET(
@@ -71,22 +78,24 @@ export async function GET(
       return NextResponse.json({ error: "Message not found" }, { status: 404 });
     }
 
-    // Resolve all messages belonging to this conversation / thread
-    const threadConditions: any[] = [];
-    if (message.threadId) {
-      threadConditions.push({ threadId: message.threadId });
-      threadConditions.push({ messageId: message.threadId });
-    }
-    if (message.messageId) {
-      threadConditions.push({ threadId: message.messageId });
-    }
-
     // Without thread headers, only the same subject (with or without reply
     // prefixes) belongs together; "contains" joined every "Invoice …" mail.
     const cleanSubject = (message.subject || "")
       .replace(/^((re|fwd|fw):\s*)+/i, "")
       .trim();
-    if (threadConditions.length === 0 && cleanSubject.length > 2) {
+    const links = threadLinkIds(message);
+    const threadConditions: any[] = [];
+    if (links.length > 0) {
+      threadConditions.push({ threadId: { in: links } }, { messageId: { in: links } });
+      // Older rows may only be linked through References; these are candidates
+      // and still need a shared id to be kept.
+      if (cleanSubject.length > 2) {
+        threadConditions.push({
+          accountId: message.accountId,
+          subject: { endsWith: cleanSubject, mode: "insensitive" as const },
+        });
+      }
+    } else if (cleanSubject.length > 2) {
       threadConditions.push({
         accountId: message.accountId,
         OR: ["", "Re: ", "Fwd: ", "Fw: "].map((prefix) => ({
@@ -98,32 +107,34 @@ export async function GET(
     let threadMessages: (typeof message)[] = [message];
 
     if (threadConditions.length > 0) {
-      const found = await prisma.message.findMany({
+      const candidates = await prisma.message.findMany({
         where: {
           AND: [{ OR: threadConditions }, { account: { userId: user.id } }],
         },
-        include: {
-          account: {
-            select: {
-              id: true,
-              userId: true,
-              label: true,
-              emailAddress: true,
-            },
-          },
-          folder: {
-            select: {
-              id: true,
-              name: true,
-              path: true,
-              specialUse: true,
-            },
-          },
-          attachments: { select: ATTACHMENT_META },
-        },
+        include: THREAD_INCLUDE,
         orderBy: { date: "desc" },
-        take: MAX_THREAD_MESSAGES,
+        take: MAX_THREAD_CANDIDATES,
       });
+      // A stored thread id may be only the direct parent: walk the links.
+      const pool = new Map(candidates.map((m) => [m.id, m]));
+      let frontier = candidates;
+      for (let round = 0; links.length > 0 && round < 10 && frontier.length > 0; round++) {
+        const ids = [...new Set(frontier.flatMap(threadLinkIds))];
+        frontier = await prisma.message.findMany({
+          where: {
+            id: { notIn: [...pool.keys()] },
+            account: { userId: user.id },
+            OR: [{ threadId: { in: ids } }, { messageId: { in: ids } }],
+          },
+          include: THREAD_INCLUDE,
+          orderBy: { date: "desc" },
+          take: MAX_THREAD_CANDIDATES,
+        });
+        frontier.forEach((m) => pool.set(m.id, m));
+      }
+      const found = (links.length > 0 ? connectedThread(message, [...pool.values()]) : candidates)
+        .toSorted((a, b) => b.date.getTime() - a.date.getTime())
+        .slice(0, MAX_THREAD_MESSAGES);
       found.reverse();
 
       if (found.length > 0) {

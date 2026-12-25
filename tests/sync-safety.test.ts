@@ -74,3 +74,19 @@ test("a folder deleted or renamed elsewhere goes away here, one with unsent loca
     await t.done();
   }
 });
+
+test("mail with a NUL character or an emoji at the preview's edge is stored", async () => {
+  const t = await fakeAccount("bad-text");
+  try {
+    const utf8 = { "Content-Type": "text/plain; charset=utf-8" };
+    t.server.deliver("INBOX", "<nul@x>", utf8, "before\0after");
+    t.server.deliver("INBOX", "<emoji@x>", utf8, `${"a".repeat(249)}😀 end`);
+    await t.sync();
+    const [nul, emoji] = await inInbox(t.fx.account.id);
+    assert.equal(nul?.bodyText?.trim(), "beforeafter");
+    assert.equal(emoji?.snippet, "a".repeat(249));
+    assert.ok(emoji?.bodyText?.includes("😀 end"));
+  } finally {
+    await t.done();
+  }
+});

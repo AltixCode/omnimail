@@ -10,6 +10,7 @@ import { isKnownMessageIdentity } from "@/lib/message-deduplication";
 import { logActivity } from "@/lib/activity-log";
 import eventBus from "./event-bus";
 import { enqueueAction, runAccountActions, uidsBeingChanged } from "./action-queue";
+import { dbSafe, snippetOf } from "@/lib/db-text";
 import { uploadDrafts } from "./draft-upload";
 import { dropGoneFolders, forgetRebuiltMailbox } from "./folders";
 import { handleIncoming } from "./incoming-mail";
@@ -460,8 +461,8 @@ class ImapWorkerPool {
                     (parsed.textAsHtml as string) ||
                     "";
                   const snippet = bodyText
-                    ? bodyText.replace(/\s+/g, " ").trim().slice(0, 250)
-                    : subject.slice(0, 250);
+                    ? snippetOf(bodyText.replace(/\s+/g, " ").trim())
+                    : snippetOf(subject);
 
                   const hasAttachments = Boolean(
                     parsed.attachments && parsed.attachments.length > 0,
@@ -470,7 +471,7 @@ class ImapWorkerPool {
                   const isStarred = flaggedUidSet.has(uid);
 
                   let newMessage = await prisma.message.create({
-                    data: {
+                    data: dbSafe({
                       accountId: account.id,
                       folderId,
                       uid,
@@ -508,7 +509,7 @@ class ImapWorkerPool {
                             })),
                           }
                         : undefined,
-                    },
+                    }),
                   });
 
                   if (gmailMessageId) knownGmailMessageIds.add(gmailMessageId);

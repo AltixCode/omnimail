@@ -1,4 +1,5 @@
 import prisma from "./db";
+import { snippetOf } from "./db-text";
 import eventBus from "@/server/event-bus";
 import imapWorkerPool from "@/server/imap-worker";
 import { AttachmentUnavailableError, loadAttachmentBase64 } from "@/server/attachment-content";
@@ -69,7 +70,7 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
     ? params.bcc.split(/[,;]/).map((s) => s.trim().replace(/^<|>$/g, "")).filter(Boolean)
     : [];
 
-  const snippet = (params.bodyText || params.subject || "").slice(0, 250);
+  const snippet = snippetOf(params.bodyText || params.subject || "");
   const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
   const now = new Date();
   const cleanedHtml = params.bodyHtml ? cleanRedundantListMarkers(params.bodyHtml) : "";

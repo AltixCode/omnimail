@@ -318,9 +318,11 @@ two 500s on `GET /api/messages?view=inbox`, `User.aiProxyToken` stored unencrypt
 
 Fixed: image proxy; drafts erased by a full sync (they had made-up UIDs and never reached the server; now uploaded to the server's Drafts folder, `src/server/draft-upload.ts`); actions lost on just-moved mail; folders matched by name fragments; calendar edits not reaching the server; repeating events undeletable; all-day events on the wrong day; invitation times wrong for other time zones; 500s leaking internals; requests before sign-in.
 
+Also fixed on 2026-12-25, seen in the production log: mail containing a NUL character, or with an emoji cut in half at the 250-character preview edge, was refused by the database and never appeared; 6 real mails had been retried on every sync (`src/lib/db-text.ts`). The same cut broke drafts and sent copies.
+
 Added: Undo (toast and `z`), rules, blocked senders, vacation reply, folder create/rename/delete, print, show original / .eml, event editing and one-date delete, phone and tablet layout.
 
-Verified: `tsc`; `next build`; 317 unit tests pass, 6 fail (all need `aiproxy.itsata.com`, unreachable here; they failed before too); Playwright at 375, 768 and 1440 px, phone also dark; real IMAP and CalDAV round trips on the QA mailbox.
+Verified: `tsc`; `next build`; 320 unit tests pass, 6 fail (all need `aiproxy.itsata.com`, unreachable here; they failed before too); Playwright at 375, 768 and 1440 px, phone also dark; real IMAP and CalDAV round trips on the QA mailbox.
 
 UNKNOWN: delivery of mail the QA mailbox sends to itself (SMTP accepts it, it never reaches the inbox; incoming mail was tested by IMAP append). AI features. A vacation reply sent to a real outside sender.
 

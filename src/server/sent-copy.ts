@@ -1,5 +1,6 @@
 import prisma from "@/lib/db";
 import { logActivity } from "@/lib/activity-log";
+import { snippetOf } from "@/lib/db-text";
 import { retryWithBackoff, RetryableError } from "@/lib/retry";
 import eventBus from "./event-bus";
 
@@ -162,7 +163,7 @@ export async function storeSentCopy(params: {
 
   const effectiveUid = uid ?? nextPlaceholderUid();
   const hasAttachments = Boolean(message.attachments?.length);
-  const snippet = (message.bodyText || message.subject || "").replace(/\s+/g, " ").trim().slice(0, 250);
+  const snippet = snippetOf((message.bodyText || message.subject || "").replace(/\s+/g, " ").trim());
 
   try {
     const row = await retryWithBackoff(

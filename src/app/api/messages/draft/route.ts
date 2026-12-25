@@ -1,4 +1,5 @@
 import { resolveAttachments } from "@/server/attachment-content";
+import { apiError } from "@/lib/api-error";
 import { NextRequest, NextResponse } from "next/server";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { saveDraft, deleteDraft } from "@/lib/drafts";
@@ -52,12 +53,8 @@ export async function POST(req: NextRequest) {
       draft,
       updatedAt: draft.date.toISOString(),
     });
-  } catch (error: any) {
-    console.error("Error saving draft:", error);
-    return NextResponse.json(
-      { error: error.message || "Failed to save draft" },
-      { status: 500 }
-    );
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -80,11 +77,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    console.error("Error deleting draft:", error);
-    return NextResponse.json(
-      { error: error.message || "Failed to delete draft" },
-      { status: 500 }
-    );
+  } catch (error) {
+    return apiError(error);
   }
 }

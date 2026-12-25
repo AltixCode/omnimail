@@ -1,10 +1,11 @@
+import { requiredEnv } from "./lib/required-env";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 
 async function testPurelymail() {
   console.log("Testing Purelymail IMAP & SMTP...");
   const email = "qa@itsata.com";
-  const pass = "kjsb5%$#tyewkjbh397%^&";
+  const pass = requiredEnv("QA_MAIL_PASSWORD");
 
   // 1. IMAP Test
   console.log("Connecting to imap.purelymail.com:993...");

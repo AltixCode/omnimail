@@ -3,6 +3,7 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import prisma from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
 import { logActivity } from "@/lib/activity-log";
+import { appendToFolder } from "./append";
 import { createImapClient, normalizePassword } from "./imap-client";
 import { classifySendError, type SendErrorInfo } from "./send-guard";
 import { storeSentCopy, type SentCopyResult } from "./sent-copy";
@@ -28,6 +29,8 @@ export interface SendMailParams {
     content: string;
     filename?: string;
   };
+  /** Extra message headers, e.g. Auto-Submitted for an automatic reply. */
+  headers?: Record<string, string>;
   /** Groups every log row of this send; also the client's idempotency key. */
   correlationId?: string;
   /** Where the send came from, for the log ("composer", "quick-reply", "scheduled", "mobile", …). */
@@ -97,6 +100,7 @@ export async function sendEmail(params: SendMailParams): Promise<SendEmailResult
     html: params.bodyHtml || (params.bodyText ? `<p>${params.bodyText.replace(/\n/g, "<br>")}</p>` : undefined),
     inReplyTo: params.inReplyTo,
     references: params.references,
+    headers: params.headers,
     icalEvent: params.icalEvent
       ? {
           filename: params.icalEvent.filename || "invite.ics",
@@ -190,19 +194,7 @@ async function appendViaImap(
   const client = createImapClient(account, { connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 60000 });
   await client.connect();
   try {
-    try {
-      const res = await client.append(path, raw, ["\\Seen"], date);
-      return res ? { uid: res.uid } : false;
-    } catch (err) {
-      // The folder exists only locally so far; create it on the server once.
-      const e = err as { responseText?: string; message?: string };
-      if (/TRYCREATE|nonexistent|does not exist|not exist/i.test(String(e?.responseText || e?.message || err))) {
-        await client.mailboxCreate(path).catch(() => {});
-        const res = await client.append(path, raw, ["\\Seen"], date);
-        return res ? { uid: res.uid } : false;
-      }
-      throw err;
-    }
+    return await appendToFolder(client, path, raw, ["\\Seen"], date);
   } finally {
     await client.logout().catch(() => client.close());
   }

@@ -26,6 +26,8 @@ export interface StreamPayload {
 }
 
 interface UseLiveStreamOptions {
+  /** Off until someone is signed in. */
+  enabled?: boolean;
   onNewMessage?: (data: any) => void;
   onMessageUpdated?: (data: any) => void;
   onMessageDeleted?: (data: any) => void;
@@ -76,6 +78,7 @@ export function playChime() {
 }
 
 export function useLiveStream(options: UseLiveStreamOptions = {}) {
+  const { enabled = true } = options;
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission>("default");
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -191,6 +194,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
   }, []);
 
   useEffect(() => {
+    if (!enabled) return;
     let reconnectTimer: NodeJS.Timeout;
 
     function connect() {
@@ -318,7 +322,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}) {
         eventSourceRef.current = null;
       }
     };
-  }, [showDesktopNotification]);
+  }, [enabled, showDesktopNotification]);
 
   return {
     isConnected,

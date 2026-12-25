@@ -1,3 +1,4 @@
+import { requiredEnv } from "./lib/required-env";
 import prisma from "@/lib/db";
 import { sendEmail } from "@/server/smtp-dispatcher";
 import imapWorkerPool from "@/server/imap-worker";
@@ -11,7 +12,7 @@ async function runQaEndToEnd() {
   console.log("=========================================================\n");
 
   const QA_EMAIL = "qa@itsata.com";
-  const QA_PASS = "kjsb5%$#tyewkjbh397%^&";
+  const QA_PASS = requiredEnv("QA_MAIL_PASSWORD");
   const TEST_USER_EMAIL = "qa-tester@altixcode.com";
 
   // Step 1: Ensure QA User exists
@@ -22,7 +23,7 @@ async function runQaEndToEnd() {
       data: {
         email: TEST_USER_EMAIL,
         name: "OmniMail QA Tester",
-        passwordHash: hashPassword("OmniMailQAPass2026!"),
+        passwordHash: hashPassword(requiredEnv("QA_APP_PASSWORD")),
       },
     });
   }

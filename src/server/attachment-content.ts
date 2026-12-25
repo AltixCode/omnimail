@@ -1,11 +1,10 @@
-import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
-import type { Attachment, Folder, MailAccount, Message } from "@prisma/client";
+import type { Attachment, MailAccount, Message } from "@prisma/client";
 import prisma from "@/lib/db";
-import { decryptSecret } from "@/lib/crypto";
+import { createImapClient } from "./imap-client";
 
 export type StoredAttachment = Attachment & {
-  message: Message & { account: MailAccount; folder: Folder | null };
+  message: Message & { account: MailAccount; folder: { path: string } | null };
 };
 
 /** The attachment's bytes, fetched from the mail server and cached if needed. */
@@ -15,20 +14,7 @@ export async function loadAttachmentBase64(attachment: StoredAttachment): Promis
   const msg = attachment.message;
   const account = msg.account;
   try {
-    let password = decryptSecret(account.imapPassEnc);
-    if (account.imapHost.includes("gmail.com") && password) {
-      const clean = password.replace(/\s+/g, "");
-      if (clean.length === 16) password = clean;
-    }
-    const client = new ImapFlow({
-      host: account.imapHost,
-      port: account.imapPort,
-      secure: account.imapSecure,
-      auth: { user: account.imapUser, pass: password },
-      logger: false,
-    });
-    client.on("error", () => {});
-
+    const client = createImapClient(account);
     await client.connect();
     const lock = await client.getMailboxLock(msg.folder?.path || "INBOX");
     try {

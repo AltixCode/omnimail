@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import caldavWorker from "@/server/caldav-worker";
@@ -260,8 +261,7 @@ export async function POST(req: NextRequest) {
       },
       events: imported,
     });
-  } catch (error: any) {
-    console.error("Error importing calendar:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

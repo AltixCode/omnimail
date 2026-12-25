@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { getContactsForUser } from "@/lib/contacts";
 
@@ -23,9 +24,6 @@ export async function GET(req: NextRequest) {
     });
   } catch (error: any) {
     console.error("Error fetching contacts:", error);
-    return NextResponse.json(
-      { error: error.message || "Failed to fetch contacts", contacts: [] },
-      { status: 500 }
-    );
+    return apiError(error);
   }
 }

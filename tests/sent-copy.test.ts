@@ -6,7 +6,7 @@ import {
   pickSentFolder,
   isLocalPlaceholderUid,
   storeSentCopy,
-  adoptSentPlaceholder,
+  adoptPlaceholder,
   planExpungedMessages,
 } from "../src/server/sent-copy";
 import { createFixture } from "./helpers/fixtures";
@@ -187,7 +187,7 @@ test("a later sync adopts the server's UID for a placeholder instead of storing 
       message: sentMessage("<adopt@example.test>"),
       retryDelaysMs: [],
     });
-    const adopted = await adoptSentPlaceholder({
+    const adopted = await adoptPlaceholder({
       folderId: result.folderId!,
       uid: 4242,
       rfcMessageId: "<adopt@example.test>",
@@ -199,7 +199,7 @@ test("a later sync adopts the server's UID for a placeholder instead of storing 
     assert.equal(rows[0].uid, 4242);
     assert.equal(rows[0].gmailMessageId, "18c0ffee");
 
-    const again = await adoptSentPlaceholder({
+    const again = await adoptPlaceholder({
       folderId: result.folderId!,
       uid: 5000,
       rfcMessageId: "<adopt@example.test>",

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import { getCurrentUser } from "@/lib/auth";
 import { sendPushNotificationToUser } from "@/lib/push-notifications";
 import { buildMailPush } from "@/lib/mail-notification";
@@ -40,8 +41,7 @@ export async function POST(req: NextRequest) {
     }));
 
     return NextResponse.json({ success: true, result });
-  } catch (error: any) {
-    console.error("POST /api/devices/test-push error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

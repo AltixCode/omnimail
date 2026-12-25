@@ -1,3 +1,4 @@
+import { icalTimeToUTC } from "./timezone";
 import ICAL from "ical.js";
 import prisma from "@/lib/db";
 
@@ -126,9 +127,11 @@ export function parseIcsString(rawIcs: string): ParsedCalendarInvite | null {
       }
     }
 
-    const startDate = event.startDate ? event.startDate.toJSDate().toISOString() : new Date().toISOString();
+    const zoneOf = (name: string) => event.component.getFirstProperty(name)?.getFirstParameter("tzid") || null;
+    const startZone = zoneOf("dtstart");
+    const startDate = event.startDate ? icalTimeToUTC(event.startDate, startZone).date.toISOString() : new Date().toISOString();
     const endDate = event.endDate
-      ? event.endDate.toJSDate().toISOString()
+      ? icalTimeToUTC(event.endDate, zoneOf("dtend") ?? startZone).date.toISOString()
       : new Date(new Date(startDate).getTime() + 3600000).toISOString();
     const isAllDay = Boolean(event.startDate && event.startDate.isDate);
 

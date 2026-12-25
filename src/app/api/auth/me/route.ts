@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { getCurrentUser } from "@/lib/auth";
+import { createImageToken } from "@/lib/image-token";
 import { oidcEnabled } from "@/lib/oidc";
 
 export const dynamic = "force-dynamic";
@@ -23,8 +25,9 @@ export async function GET(req: NextRequest) {
       setupRequired,
       oidcEnabled: oidcEnabled(),
       user: user || null,
+      imageToken: user ? createImageToken() : null,
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

@@ -18,6 +18,7 @@
  * - in:inbox / in:sent / in:trash / in:archive / in:starred / in:all
  * - -word (exclusion / doesn't have)
  * - "exact phrase"
+ * - word OR other (either one)
  * - Free text words (searched across subject, body, snippet, from, to, cc, attachment filenames)
  */
 
@@ -38,6 +39,8 @@ export interface ParsedSearchQuery {
   isStarred?: boolean;
   inView?: "inbox" | "sent" | "trash" | "archive" | "starred" | "spam" | "drafts" | "all";
   freeWords: string[];
+  /** "a OR b": one word of each group has to match. */
+  anyWords: string[][];
   excludeWords: string[];
 }
 
@@ -129,7 +132,9 @@ export function tokenizeQuery(query: string): string[] {
 
   for (let i = 0; i < query.length; i++) {
     const char = query[i];
-    if ((char === '"' || char === "'") && (!inQuotes || char === quoteChar)) {
+    // A quote opens a phrase at the start of a word or value, not in "don't".
+    const opens = current === "" || /[:-]$/.test(current);
+    if ((char === '"' || char === "'") && (inQuotes ? char === quoteChar : opens)) {
       if (inQuotes) {
         inQuotes = false;
         quoteChar = "";
@@ -168,6 +173,26 @@ function stripQuotes(str: string): string {
   return str;
 }
 
+/** Moves runs of plain words joined by OR into `groups`; returns the other tokens. */
+function takeAlternatives(tokens: string[], groups: string[][]): string[] {
+  const isWord = (t: string | undefined): t is string =>
+    t !== undefined && t !== "OR" && !t.startsWith("-") && !/^[a-z_]+:/i.test(t);
+  const rest: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const group = [tokens[i]!];
+    while (isWord(tokens[i]) && tokens[i + 1] === "OR" && isWord(tokens[i + 2])) {
+      group.push(tokens[i + 2]!);
+      i += 2;
+    }
+    if (group.length > 1) groups.push(group.map(stripQuotes).filter(Boolean));
+    else rest.push(group[0]!);
+  }
+  return rest;
+}
+
+/** Text for a database "contains": % and _ mean themselves. */
+export const literal = (text: string) => text.replace(/[\\%_]/g, "\\$&");
+
 /**
  * Parses a Gmail-style search query string into structured parameters
  */
@@ -176,6 +201,7 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
   const parsed: ParsedSearchQuery = {
     raw: trimmed,
     freeWords: [],
+    anyWords: [],
     excludeWords: [],
   };
 
@@ -183,7 +209,7 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
     return parsed;
   }
 
-  const tokens = tokenizeQuery(trimmed);
+  const tokens = takeAlternatives(tokenizeQuery(trimmed), parsed.anyWords);
 
   for (const token of tokens) {
     const colonIdx = token.indexOf(":");

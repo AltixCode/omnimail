@@ -40,7 +40,8 @@ test("mail shortcuts follow the common bindings", () => {
   assert.equal(key("c"), "compose");
   assert.equal(key("/"), "search");
   assert.equal(key("?"), "help");
-  assert.equal(key("z"), null);
+  assert.equal(key("z"), "undo");
+  assert.equal(key("y"), null);
 });
 
 test("shortcuts stay out of the way while typing or with modifiers", () => {

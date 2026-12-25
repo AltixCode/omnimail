@@ -11,6 +11,14 @@ import {
   partitionCalendarEventChanges,
   shouldPruneCalendarEvents,
 } from "@/lib/calendar-sync";
+import { escapeHtml } from "@/lib/email-quote";
+import { forCalendarServer, newEventIcs } from "@/lib/event-ics";
+
+const REMOTE_TIMEOUT_MS = 20_000;
+export const READ_ONLY_CALENDAR = "This calendar is a subscription, so its events cannot be changed here";
+
+/** Published feeds (ICS, webcal, Outlook) can only be read. */
+const isSubscribedFeed = (url: string) => url.endsWith(".ics") || url.includes(".ics?") || url.includes("/owa/calendar/");
 
 export function isGoogleAccount(account: {
   emailAddress?: string | null;
@@ -899,8 +907,46 @@ export class CaldavWorker {
   }
 
   /**
-   * Pushes a new or updated event to remote CalDAV server if calendar has caldavUrl
+   * Where a calendar's events live on its server: null for a calendar kept
+   * only here, `readOnly` for a subscribed feed.
    */
+  private async remoteOf(calendarId: string) {
+    const calendar = await prisma.calendar.findUnique({ where: { id: calendarId }, include: { account: true } });
+    if (!calendar?.caldavUrl) return null;
+    if (isSubscribedFeed(calendar.caldavUrl)) return { missingLogin: false as const, readOnly: true as const };
+    const { account } = calendar;
+    const username = account.caldavUser || account.imapUser || account.emailAddress;
+    const passEnc = account.caldavPassEnc || account.imapPassEnc;
+    if (!username || !passEnc) return { missingLogin: true as const };
+    return {
+      missingLogin: false as const,
+      readOnly: false as const,
+      account,
+      baseUrl: calendar.caldavUrl.endsWith("/") ? calendar.caldavUrl : `${calendar.caldavUrl}/`,
+      authorization: `Basic ${Buffer.from(`${username}:${decryptSecret(passEnc)}`).toString("base64")}`,
+    };
+  }
+
+  /** Events made in another app may be stored under any file name, so ask for it. */
+  private async eventUrl(baseUrl: string, authorization: string, uid: string): Promise<string> {
+    const fallback = `${baseUrl}${encodeURIComponent(uid)}.ics`;
+    const res = await fetch(baseUrl, {
+      method: "REPORT",
+      headers: { Authorization: authorization, "Content-Type": "application/xml; charset=utf-8", Depth: "1" },
+      body: `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID"><c:text-match collation="i;octet">${escapeHtml(uid)}</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`,
+      signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+    }).catch(() => null);
+    if (!res?.ok) return fallback;
+    const hrefs = [...(await res.text()).matchAll(/<(?:[\w-]+:)?href[^>]*>([^<]+)</gi)]
+      .map((m) => m[1]!.trim().replaceAll("&amp;", "&"))
+      .filter((href) => !href.endsWith("/"));
+    // Text matching finds longer ids too; only a single answer is certain.
+    if (hrefs.length !== 1) return fallback;
+    const url = new URL(hrefs[0]!, baseUrl);
+    return url.origin === new URL(baseUrl).origin ? url.href : fallback;
+  }
+
+  /** Writes an event to its calendar server. Calendars kept only here need nothing. */
   async pushEventToRemote(
     calendarId: string,
     event: {
@@ -915,172 +961,64 @@ export class CaldavWorker {
       rawIcs?: string | null;
       organizer?: string | null;
       attendees?: string[] | null;
-    }
+    },
   ): Promise<{ success: boolean; error?: string }> {
     try {
-      const calendar = await prisma.calendar.findUnique({
-        where: { id: calendarId },
-        include: { account: true },
-      });
-      if (!calendar || !calendar.caldavUrl) {
-        return { success: true }; // Local-only calendar
-      }
-
-      // Read-only subscription feeds (ICS / webcal / Outlook published) cannot be written via CalDAV PUT
-      if (
-        calendar.caldavUrl.endsWith(".ics") ||
-        calendar.caldavUrl.includes(".ics?") ||
-        calendar.caldavUrl.includes("/owa/calendar/")
-      ) {
-        return { success: true };
-      }
-
-      const account = calendar.account;
-      const username = account.caldavUser || account.imapUser || account.emailAddress;
-      const passEnc = account.caldavPassEnc || account.imapPassEnc;
-      if (!username || !passEnc) {
-        return { success: false, error: "Missing CalDAV credentials" };
-      }
-      const password = decryptSecret(passEnc);
-      const auth = Buffer.from(`${username}:${password}`).toString("base64");
-
-      const formatIcalDate = (d: Date, allDay?: boolean) => {
-        if (allDay) {
-          return d.toISOString().slice(0, 10).replace(/-/g, "");
-        }
-        return d.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
-      };
-
-      const dtStamp = formatIcalDate(new Date());
-      const dtStart = formatIcalDate(new Date(event.startDate), event.isAllDay);
-      const dtEnd = formatIcalDate(new Date(event.endDate), event.isAllDay);
-
-      const dtStartLine = event.isAllDay
-        ? `DTSTART;VALUE=DATE:${dtStart}`
-        : `DTSTART:${dtStart}`;
-      const dtEndLine = event.isAllDay
-        ? `DTEND;VALUE=DATE:${dtEnd}`
-        : `DTEND:${dtEnd}`;
-
-      let icsData = event.rawIcs;
-      if (!icsData || !icsData.startsWith("BEGIN:VCALENDAR")) {
-        const lines = [
-          "BEGIN:VCALENDAR",
-          "VERSION:2.0",
-          "PRODID:-//OmniMail//EN",
-          "CALSCALE:GREGORIAN",
-          "METHOD:REQUEST",
-          "BEGIN:VEVENT",
-          `UID:${event.uid}`,
-          `DTSTAMP:${dtStamp}`,
-          dtStartLine,
-          dtEndLine,
-          `SUMMARY:${event.summary.replace(/[\r\n]+/g, " ")}`,
-        ];
-
-        const organizer = event.organizer || account.emailAddress;
-        if (organizer) {
-          lines.push(`ORGANIZER;CN=${account.label || organizer}:mailto:${organizer}`);
-        }
-
-        if (event.attendees && event.attendees.length > 0) {
-          for (const att of event.attendees) {
-            const email = att.trim();
-            if (email) {
-              lines.push(`ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=${email}:mailto:${email}`);
-            }
-          }
-        }
-
-        if (event.rrule) {
-          lines.push(`RRULE:${event.rrule.replace(/^RRULE:/i, "")}`);
-        }
-
-        if (event.description) {
-          lines.push(`DESCRIPTION:${event.description.replace(/\r?\n/g, "\\n")}`);
-        }
-        if (event.location) {
-          lines.push(`LOCATION:${event.location.replace(/[\r\n]+/g, " ")}`);
-        }
-
-        lines.push("END:VEVENT", "END:VCALENDAR");
-        icsData = lines.join("\r\n");
-      }
-
-      let baseCalUrl = calendar.caldavUrl;
-      if (!baseCalUrl.endsWith("/")) baseCalUrl += "/";
-      const targetUrl = `${baseCalUrl}${encodeURIComponent(event.uid)}.ics`;
-
-      const res = await fetch(targetUrl, {
+      const remote = await this.remoteOf(calendarId);
+      if (!remote) return { success: true };
+      if (remote.missingLogin) return { success: false, error: "Add the calendar password in the account settings first" };
+      if (remote.readOnly) return { success: false, error: READ_ONLY_CALENDAR };
+      const organizer = event.organizer || remote.account.emailAddress;
+      const ics = event.rawIcs?.startsWith("BEGIN:VCALENDAR")
+        ? event.rawIcs
+        : newEventIcs({
+            uid: event.uid,
+            summary: event.summary,
+            description: event.description ?? null,
+            location: event.location ?? null,
+            start: new Date(event.startDate),
+            end: new Date(event.endDate),
+            isAllDay: Boolean(event.isAllDay),
+            rrule: event.rrule ?? null,
+            organizer: organizer ? { name: remote.account.label || organizer, email: organizer } : null,
+            attendees: event.attendees ?? [],
+          });
+      const res = await fetch(await this.eventUrl(remote.baseUrl, remote.authorization, event.uid), {
         method: "PUT",
-        headers: {
-          Authorization: `Basic ${auth}`,
-          "Content-Type": "text/calendar; charset=utf-8",
-        },
-        body: icsData,
+        headers: { Authorization: remote.authorization, "Content-Type": "text/calendar; charset=utf-8" },
+        body: forCalendarServer(ics),
+        signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
       });
-
-      if (!res.ok && res.status !== 201 && res.status !== 204) {
+      if (!res.ok) {
         console.warn(`Remote CalDAV PUT warning (${res.status}):`, await res.text().catch(() => ""));
-        return { success: false, error: `Remote CalDAV returned HTTP ${res.status}` };
+        return { success: false, error: `The calendar server refused the change (HTTP ${res.status})` };
       }
-
       return { success: true };
-    } catch (err: any) {
+    } catch (err) {
       console.error("Error pushing event to remote CalDAV:", err);
-      return { success: false, error: err.message };
+      return { success: false, error: "The calendar server could not be reached" };
     }
   }
 
-  /**
-   * Deletes an event from remote CalDAV server if calendar has caldavUrl
-   */
+  /** Deletes an event from its calendar server. One that is already gone counts as deleted. */
   async deleteRemoteEvent(calendarId: string, uid: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const calendar = await prisma.calendar.findUnique({
-        where: { id: calendarId },
-        include: { account: true },
-      });
-      if (!calendar || !calendar.caldavUrl) {
-        return { success: true }; // Local-only
-      }
-
-      if (
-        calendar.caldavUrl.endsWith(".ics") ||
-        calendar.caldavUrl.includes(".ics?") ||
-        calendar.caldavUrl.includes("/owa/calendar/")
-      ) {
-        return { success: true };
-      }
-
-      const account = calendar.account;
-      const username = account.caldavUser || account.imapUser || account.emailAddress;
-      const passEnc = account.caldavPassEnc || account.imapPassEnc;
-      if (!username || !passEnc) {
-        return { success: false, error: "Missing CalDAV credentials" };
-      }
-      const password = decryptSecret(passEnc);
-      const auth = Buffer.from(`${username}:${password}`).toString("base64");
-
-      let baseCalUrl = calendar.caldavUrl;
-      if (!baseCalUrl.endsWith("/")) baseCalUrl += "/";
-      const targetUrl = `${baseCalUrl}${encodeURIComponent(uid)}.ics`;
-
-      const res = await fetch(targetUrl, {
+      const remote = await this.remoteOf(calendarId);
+      if (!remote) return { success: true };
+      if (remote.missingLogin) return { success: false, error: "Add the calendar password in the account settings first" };
+      if (remote.readOnly) return { success: false, error: READ_ONLY_CALENDAR };
+      const res = await fetch(await this.eventUrl(remote.baseUrl, remote.authorization, uid), {
         method: "DELETE",
-        headers: {
-          Authorization: `Basic ${auth}`,
-        },
+        headers: { Authorization: remote.authorization },
+        signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
       });
-
-      if (!res.ok && res.status !== 204 && res.status !== 404) {
-        return { success: false, error: `Remote CalDAV DELETE returned HTTP ${res.status}` };
+      if (!res.ok && res.status !== 404) {
+        return { success: false, error: `The calendar server refused to delete it (HTTP ${res.status})` };
       }
-
       return { success: true };
-    } catch (err: any) {
+    } catch (err) {
       console.error("Error deleting remote CalDAV event:", err);
-      return { success: false, error: err.message };
+      return { success: false, error: "The calendar server could not be reached" };
     }
   }
 }

@@ -23,6 +23,7 @@ import {
   PanelRightClose,
 } from "lucide-react";
 import { CALENDAR_PALETTE } from "@/lib/calendar-colors";
+import { eventStart, occursOn } from "@/lib/event-dates";
 import { formatTimeDual } from "@/lib/timezone";
 
 interface AgendaEvent {
@@ -79,13 +80,7 @@ export function TodayAgendaSidebar({
       );
       if (res.ok && activeDateRef.current === dateKey) {
         const data = await res.json();
-        const dayStart = startOfDay(targetDate);
-        const dayEnd = endOfDay(targetDate);
-        const dayEvents: AgendaEvent[] = (data.events || []).filter(
-          (ev: AgendaEvent) =>
-            parseISO(ev.startDate) <= dayEnd &&
-            parseISO(ev.endDate) >= dayStart,
-        );
+        const dayEvents: AgendaEvent[] = (data.events || []).filter((ev: AgendaEvent) => occursOn(ev, targetDate));
         dayEvents.sort(
           (a, b) =>
             new Date(a.startDate).getTime() - new Date(b.startDate).getTime(),
@@ -301,7 +296,7 @@ export function TodayAgendaSidebar({
                 <button
                   type="button"
                   key={ev.id}
-                  onClick={() => onSelectEvent?.(parseISO(ev.startDate), ev.id)}
+                  onClick={() => onSelectEvent?.(eventStart(ev), ev.id)}
                   className="w-full text-left px-3.5 py-2.5 hover:bg-slate-50 transition-colors flex items-start gap-2.5"
                 >
                   <div

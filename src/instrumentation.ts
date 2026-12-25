@@ -1,11 +1,11 @@
 import { serverErrorTrackOptions, scrubErrorEvent } from "@/lib/errortrack";
-import { assertSessionSecret } from "@/lib/session-token";
 
 let errorTrackReady = false;
 
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     // Fail closed: never serve sessions signed with a missing or public key.
+    const { assertSessionSecret } = await import("@/lib/session-token");
     assertSessionSecret();
 
     const options = serverErrorTrackOptions(process.env.ERRORTRACK_DSN);
@@ -17,6 +17,14 @@ export async function register() {
       } catch (err) {
         console.warn("ErrorTrack init failed:", err instanceof Error ? err.message : err);
       }
+    }
+
+    // New mail has to reach phones (and rules) also when no browser is open.
+    try {
+      const { imapWorkerPool } = await import("@/server/imap-worker");
+      await imapWorkerPool.startAllActive();
+    } catch (err) {
+      console.warn("Failed to auto-start IMAP workers:", err);
     }
 
     try {

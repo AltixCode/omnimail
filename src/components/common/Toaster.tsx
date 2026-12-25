@@ -61,6 +61,8 @@ function ToastItem({ t }: { t: Toast }) {
           type="button"
           className="omni-toast-action"
           onClick={() => {
+            // A failed action's Retry reuses its toast; an Undo works once.
+            if (t.kind === "success") dismiss(t.id);
             t.action!.onClick();
           }}
         >

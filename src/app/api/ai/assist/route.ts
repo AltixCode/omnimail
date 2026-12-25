@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { aiError } from "@/lib/api-error";
+import { BadRequestError } from "@/lib/bad-request";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import {
@@ -25,6 +27,9 @@ export async function POST(req: NextRequest) {
       recipient,
       threadMessages: clientThreadMessages,
     } = body || {};
+    if (action === "rephrase" ? !String(text ?? "").trim() : !(text || instruction || messageId || clientThreadMessages?.length)) {
+      throw new BadRequestError(action === "rephrase" ? "There is no text to rephrase" : "Say what to write, or open a message to answer");
+    }
 
     let resolvedThreadMessages: ThreadMessageContext[] = [];
 
@@ -130,14 +135,7 @@ export async function POST(req: NextRequest) {
       action: result.action,
       model: result.model,
     });
-  } catch (err: any) {
-    if (err.name === "UnauthenticatedError" || err.status === 401) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    console.error("AI Assist API error:", err);
-    return NextResponse.json(
-      { error: err.message || "Failed to generate AI assist response" },
-      { status: 500 },
-    );
+  } catch (err) {
+    return aiError(err);
   }
 }

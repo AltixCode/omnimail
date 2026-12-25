@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { loadAttachmentBase64 } from "@/server/attachment-content";
 import { getOrCreateDefaultUser } from "@/lib/user";
@@ -56,8 +57,7 @@ export async function GET(
         "Cache-Control": "private, max-age=86400",
       },
     });
-  } catch (error: any) {
-    console.error("Error downloading attachment:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

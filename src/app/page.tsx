@@ -2,6 +2,13 @@
 
 import { usePreferences } from "@/hooks/usePreferences";
 import { shortcutFor, type ShortcutAction } from "@/lib/shortcuts";
+import { folderRole, type FolderRole } from "@/lib/folder-roles";
+import type { RuleInput } from "@/lib/mail-rules";
+import { getToasts, type ToastAction } from "@/lib/toast";
+import { MessageMoreMenu } from "@/components/mail/MessageMoreMenu";
+import { SourceDialog, downloadOriginal } from "@/components/mail/SourceDialog";
+import { FolderDialog, type FolderTask } from "@/components/mail/FolderDialog";
+import { ruleForSender } from "@/components/settings/RulesPanel";
 import { SnoozeMenu } from "@/components/mail/SnoozeMenu";
 import { ShortcutsDialog } from "@/components/mail/ShortcutsDialog";
 import { AlarmClock } from "lucide-react";
@@ -33,6 +40,8 @@ import {
   ChevronRight,
   ChevronDown,
   ChevronLeft,
+  EllipsisVertical,
+  PenLine,
   Bell,
   BellOff,
   Reply,
@@ -68,7 +77,8 @@ import {
   RotateCcw,
 } from "lucide-react";
 
-import { MailRenderer } from "@/components/mail/MailRenderer";
+import { MailRenderer, printMail } from "@/components/mail/MailRenderer";
+import { hasRemoteImages } from "@/lib/mail-html";
 import { MailComposer } from "@/components/mail/MailComposer";
 import { ResizableComposerModal } from "@/components/mail/ResizableComposerModal";
 import { CalendarView } from "@/components/calendar/CalendarView";
@@ -139,6 +149,7 @@ interface FolderItem {
 
 interface MessageListItem {
   id: string;
+  snoozedUntil?: string | null;
   accountId: string;
   folderId: string;
   uid: number;
@@ -190,112 +201,32 @@ interface FullMessage extends MessageListItem {
   }>;
 }
 
+const SYSTEM_FOLDERS: [FolderRole, string, typeof Inbox][] = [
+  ["inbox", "Inbox", Inbox],
+  ["sent", "Sent", Send],
+  ["drafts", "Drafts", FileText],
+  ["archive", "Archive", Archive],
+  ["spam", "Spam", ShieldAlert],
+  ["trash", "Trash", Trash2],
+];
+
+const roleOf = (f: { name?: string | null; path?: string | null; specialUse?: string | null } | null | undefined) =>
+  f ? folderRole({ name: f.name ?? "", path: f.path ?? f.name ?? "", specialUse: f.specialUse ?? null }) : null;
+/** Gmail's "[Gmail]" only groups folders and never holds mail. */
+const holdsMail = (f: FolderItem) => !/^\[(gmail|google mail)\]$/i.test(f.path);
+const isStarredFolder = (f: FolderItem) => f.specialUse === "\\Flagged";
+
 function splitAccountFolders(folders: FolderItem[]) {
-  // Filter out IMAP container namespaces that don't hold mail directly
-  const valid = folders.filter(
-    (f) =>
-      f.name !== "[Gmail]" &&
-      f.path !== "[Gmail]" &&
-      f.name !== "[Google Mail]" &&
-      f.path !== "[Google Mail]",
-  );
-
-  const systemOrder = [
-    {
-      key: "inbox",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Inbox" ||
-        f.path === "INBOX" ||
-        f.name.toUpperCase() === "INBOX",
-      cleanName: "Inbox",
-      Icon: Inbox,
-    },
-    {
-      key: "starred",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Flagged" ||
-        f.path.toLowerCase().includes("starred") ||
-        f.name.toLowerCase().includes("starred"),
-      cleanName: "Starred",
-      Icon: Star,
-    },
-    {
-      key: "sent",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Sent" ||
-        f.path.toLowerCase().includes("sent") ||
-        f.name.toLowerCase().includes("sent"),
-      cleanName: "Sent",
-      Icon: Send,
-    },
-    {
-      key: "drafts",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Drafts" ||
-        f.path.toLowerCase().includes("draft") ||
-        f.name.toLowerCase().includes("draft"),
-      cleanName: "Drafts",
-      Icon: FileText,
-    },
-    {
-      key: "archive",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Archive" ||
-        f.specialUse === "\\All" ||
-        f.path.toLowerCase().includes("all mail") ||
-        f.name.toLowerCase().includes("all mail") ||
-        f.path.toLowerCase().includes("archive") ||
-        f.name.toLowerCase().includes("archive"),
-      cleanName: "All Mail",
-      Icon: Archive,
-    },
-    {
-      key: "spam",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Junk" ||
-        f.path.toLowerCase().includes("spam") ||
-        f.name.toLowerCase().includes("spam") ||
-        f.path.toLowerCase().includes("junk") ||
-        f.name.toLowerCase().includes("junk"),
-      cleanName: "Spam",
-      Icon: ShieldAlert,
-    },
-    {
-      key: "trash",
-      matcher: (f: FolderItem) =>
-        f.specialUse === "\\Trash" ||
-        f.path.toLowerCase().includes("trash") ||
-        f.name.toLowerCase().includes("trash") ||
-        f.path.toLowerCase().includes("bin") ||
-        f.name.toLowerCase().includes("bin"),
-      cleanName: "Trash",
-      Icon: Trash2,
-    },
-  ];
-
-  const systemFolders: Array<{
-    folder: FolderItem;
-    displayName: string;
-    Icon: any;
-  }> = [];
-  const systemIds = new Set<string>();
-
-  for (const sys of systemOrder) {
-    const match = valid.find((f) => sys.matcher(f));
-    if (match && !systemIds.has(match.id)) {
-      systemFolders.push({
-        folder: match,
-        displayName: sys.cleanName,
-        Icon: sys.Icon,
-      });
-      systemIds.add(match.id);
-    }
+  const valid = folders.filter(holdsMail);
+  const systemFolders: Array<{ folder: FolderItem; displayName: string; Icon: typeof Inbox }> = [];
+  for (const [role, displayName, Icon] of SYSTEM_FOLDERS) {
+    const folder = valid.find((f) => roleOf(f) === role);
+    if (folder) systemFolders.push({ folder, displayName, Icon });
   }
-
-  // Any remaining folders are custom labels / folders created by the user
-  const userLabels = valid.filter((f) => !systemIds.has(f.id));
-
-  return { systemFolders, userLabels };
+  const starred = valid.find(isStarredFolder);
+  if (starred) systemFolders.splice(1, 0, { folder: starred, displayName: "Starred", Icon: Star });
+  const systemIds = new Set(systemFolders.map(({ folder }) => folder.id));
+  return { systemFolders, userLabels: valid.filter((f) => !systemIds.has(f.id)) };
 }
 
 function parseAddressesForDisplay(raw: string | null | undefined): string[] {
@@ -430,6 +361,47 @@ function MoveToMenu({
             ))}
           </>
         )}
+      </div>
+    </>
+  );
+}
+
+function FolderMenu({ folder, onTask }: { folder: FolderItem; onTask: (task: FolderTask) => void }) {
+  const id = `folder-menu-${folder.id}`;
+  const items: [string, FolderTask][] = [
+    ["Rename…", { mode: "rename", folder }],
+    ["New folder inside…", { mode: "create", accountId: folder.accountId, parent: folder }],
+    ["Delete…", { mode: "delete", folder }],
+  ];
+  return (
+    <>
+      <button
+        type="button"
+        popoverTarget={id}
+        style={{ anchorName: `--${id}` } as React.CSSProperties}
+        className="folder-menu-button"
+        aria-label={`Options for folder ${folder.name}`}
+      >
+        <EllipsisVertical className="size-3.5" aria-hidden="true" />
+      </button>
+      <div
+        id={id}
+        popover="auto"
+        style={{ positionAnchor: `--${id}` } as React.CSSProperties}
+        className="anchored-menu w-48 rounded-xl border border-slate-700 bg-slate-900 p-1.5 text-sm text-slate-200 shadow-xl"
+      >
+        {items.map(([label, task]) => (
+          <button
+            key={label}
+            type="button"
+            popoverTarget={id}
+            popoverTargetAction="hide"
+            onClick={() => onTask(task)}
+            className="block w-full rounded-lg px-3 py-2 text-left hover:bg-slate-800"
+          >
+            {label}
+          </button>
+        ))}
       </div>
     </>
   );
@@ -965,6 +937,7 @@ export default function OmniMailApp() {
         setContextMenuFolderSubmenuOpen(false);
         setIsBatchMoveOpen(false);
         setIsDetailMoveOpen(false);
+        setIsNavOpen(false);
       }
     };
     window.addEventListener("click", handleCloseMenu);
@@ -1003,10 +976,17 @@ export default function OmniMailApp() {
     }
   }, []);
 
+  const [folderTask, setFolderTask] = useState<FolderTask | null>(null);
+  const [sourceMessageId, setSourceMessageId] = useState<string | null>(null);
+  const [ruleDraft, setRuleDraft] = useState<RuleInput | null>(null);
+  /** The sidebar as a drawer, on screens too narrow to keep it open. */
+  const [isNavOpen, setIsNavOpen] = useState(false);
+  useEffect(() => setIsNavOpen(false), [currentTab, currentView, selectedFolderId, selectedMessageId]);
+
   // Account Modal
   const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
   const [accountModalTab, setAccountModalTab] = useState<
-    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "preferences"
+    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "preferences" | "rules" | "vacation"
   >("list");
 
   // Trusted Senders (Remote Images automatic loading)
@@ -1027,9 +1007,6 @@ export default function OmniMailApp() {
     }
   }, []);
 
-  useEffect(() => {
-    loadTrustedSenders();
-  }, [loadTrustedSenders]);
 
   const handleAlwaysLoadFromSender = async (email: string) => {
     try {
@@ -1087,6 +1064,11 @@ export default function OmniMailApp() {
     return false;
   }, [cleanSenderEmail, trustedSenders]);
 
+  const threadHasRemoteImages = useMemo(
+    () => [activeDisplayMessage, ...threadMessages].some((m) => hasRemoteImages(m?.bodyHtml)),
+    [activeDisplayMessage, threadMessages],
+  );
+
   const [notifBannerDismissed, setNotifBannerDismissed] = useState<boolean>(
     () => {
       if (typeof window !== "undefined") {
@@ -1131,6 +1113,8 @@ export default function OmniMailApp() {
   preferencesRef.current = preferences;
   const [isShortcutHelpOpen, setIsShortcutHelpOpen] = useState(false);
   const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  // Opens the image proxy for the mail reader, which cannot send the session cookie.
+  const [imageToken, setImageToken] = useState("");
   const [oidcEnabled, setOidcEnabled] = useState<boolean>(false);
 
   const checkAuth = useCallback(async () => {
@@ -1141,6 +1125,7 @@ export default function OmniMailApp() {
         setSetupRequired(Boolean(data.setupRequired));
         setOidcEnabled(Boolean(data.oidcEnabled));
         if (data.authenticated && data.user) {
+          setImageToken(data.imageToken ?? "");
           setCurrentUser(data.user);
         } else {
           setCurrentUser(null);
@@ -1156,6 +1141,10 @@ export default function OmniMailApp() {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (currentUser) loadTrustedSenders();
+  }, [currentUser, loadTrustedSenders]);
 
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -1236,8 +1225,8 @@ export default function OmniMailApp() {
   }, []);
 
   useEffect(() => {
-    loadAccountsAndFolders();
-  }, [loadAccountsAndFolders]);
+    if (currentUser) loadAccountsAndFolders();
+  }, [currentUser, loadAccountsAndFolders]);
 
   useEffect(() => {
     if (!selectedAccountId) return;
@@ -1318,8 +1307,9 @@ export default function OmniMailApp() {
             hasMoreRef.current = moreAvailable;
           }
 
-          // Auto select first message if none selected
-          if (incoming.length > 0 && !selectedMessageIdRef.current) {
+          // Fill the reading pane; on a phone that would hide the list instead.
+          const hasReadingPane = window.matchMedia("(width >= 48rem)").matches;
+          if (hasReadingPane && incoming.length > 0 && !selectedMessageIdRef.current) {
             setSelectedMessageId(incoming[0].id);
           }
         }
@@ -1342,8 +1332,8 @@ export default function OmniMailApp() {
   );
 
   useEffect(() => {
-    loadMessages(false, true);
-  }, [loadMessages]);
+    if (currentUser) loadMessages(false, true);
+  }, [currentUser, loadMessages]);
 
   // Load More Messages (Endless Scrolling)
   const loadMoreMessages = useCallback(async () => {
@@ -1586,6 +1576,7 @@ export default function OmniMailApp() {
   // Real-Time Live Stream SSE Integration
   const { isConnected, notificationPermission, requestNotificationPermission } =
     useLiveStream({
+      enabled: Boolean(currentUser),
       onAccountsChanged: () => {
         loadAccountsAndFolders();
         loadMessages(true, false);
@@ -1701,6 +1692,7 @@ export default function OmniMailApp() {
 
   // Upcoming Calendar Reminders (10-30 minutes before event)
   useEffect(() => {
+    if (!currentUser) return;
     const remindedEvents = new Set<string>();
 
     const checkUpcomingReminders = async () => {
@@ -1716,6 +1708,7 @@ export default function OmniMailApp() {
         const upcomingList: any[] = data.events || [];
 
         for (const ev of upcomingList) {
+          if (ev.isAllDay) continue;
           const startTime = new Date(ev.startDate).getTime();
           const diffMinutes = Math.round((startTime - now) / 60000);
 
@@ -1774,7 +1767,7 @@ export default function OmniMailApp() {
     checkUpcomingReminders();
     const timer = setInterval(checkUpcomingReminders, 60000);
     return () => clearInterval(timer);
-  }, [openNotificationTarget]);
+  }, [currentUser, openNotificationTarget]);
 
   // Dynamic Browser Tab Title with unread counter
   useEffect(() => {
@@ -1877,15 +1870,49 @@ export default function OmniMailApp() {
     loadAccountsAndFolders();
   };
 
+  const undoAction = (run: () => Promise<unknown>): ToastAction => ({
+    label: "Undo",
+    onClick: () => {
+      void runAction({ label: "Undo", success: "Undone", run }).then(() => {
+        loadMessages(true, false);
+        loadAccountsAndFolders();
+      });
+    },
+  });
+
+  /** Puts messages back in the folders they are in now. */
+  const undoMove = (ids: string[]): ToastAction | undefined => {
+    const known = [...messages, ...threadMessages, ...(fullMessage ? [fullMessage] : [])];
+    const origins = Map.groupBy(ids, (id) => known.find((m) => m.id === id)?.folderId);
+    if (origins.has(undefined)) return undefined;
+    return undoAction(() =>
+      Promise.all(
+        [...origins].map(([folderId, messageIds]) =>
+          postJson("/api/messages/batch", { action: "move", folderId, messageIds }),
+        ),
+      ),
+    );
+  };
+
+  const isInTrash = (msgId: string) => {
+    const known = messages.find((m) => m.id === msgId) ?? (fullMessage?.id === msgId ? fullMessage : null);
+    const folder = folders.find((f) => f.id === known?.folderId);
+    return currentView === "trash" || roleOf(folder) === "trash";
+  };
+
   const removeFromListAfter = async (
     msgId: string,
     label: string,
     success: string,
     run: () => Promise<unknown>,
+    undo: ToastAction | undefined = undoMove([msgId]),
   ) => {
     const accountId = accountOfMessage(msgId);
-    const ok = await runAction({ label, run, success, accountId });
-    if (ok === undefined) return;
+    const ok = await runAction({ label, run, success, accountId, successAction: undo });
+    if (ok !== undefined) dropFromList(msgId);
+  };
+
+  const dropFromList = (msgId: string) => {
     captureMessagesScrollAnchor();
     setMessages((prev) => prev.filter((m) => m.id !== msgId));
     if (selectedMessageId === msgId) {
@@ -1894,26 +1921,75 @@ export default function OmniMailApp() {
     loadAccountsAndFolders();
   };
 
+  const removeWithoutUndo = async (msgId: string, label: string, success: string, run: () => Promise<unknown>) => {
+    const ok = await runAction({ label, run, success, accountId: accountOfMessage(msgId) });
+    if (ok !== undefined) dropFromList(msgId);
+  };
+
   // Move Message to Trash / Delete
   const handleDeleteMessage = (msgId: string) => {
+    const remove = () => apiJson(`/api/messages/${msgId}`, { method: "DELETE" });
+    if (isInTrash(msgId)) {
+      if (!window.confirm("Delete this message for good? This cannot be undone.")) return;
+      return removeWithoutUndo(msgId, "Delete", "Deleted", remove);
+    }
     if (preferencesRef.current.confirmDelete && !window.confirm("Delete this message?")) return;
-    return removeFromListAfter(msgId, "Delete", "Moved to Trash", () =>
-      apiJson(`/api/messages/${msgId}`, { method: "DELETE" }),
-    );
+    return removeFromListAfter(msgId, "Delete", "Moved to Trash", remove);
   };
 
   const handleSnoozeMessage = (msgId: string, until: Date | null) =>
     removeFromListAfter(
       msgId,
       until ? "Snooze" : "Unsnooze",
-      until ? `Snoozed until ${until.toLocaleString()}` : "Back in the Inbox",
+      until ? `Snoozed until ${format(until, "EEE d MMM, HH:mm")}` : "Back in the Inbox",
       () =>
         postJson("/api/messages/batch", {
           messageIds: [msgId],
           action: until ? "snooze" : "unsnooze",
           until: until?.toISOString(),
         }),
+      undoAction(() =>
+        until
+          ? postJson("/api/messages/batch", { messageIds: [msgId], action: "unsnooze" })
+          : postJson("/api/messages/batch", {
+              messageIds: [msgId],
+              action: "snooze",
+              until: messages.find((m) => m.id === msgId)?.snoozedUntil,
+            }),
+      ),
     );
+
+  const handleBlockSender = async (address: string) => {
+    if (!window.confirm(`Block ${address}? New mail from this address goes straight to Spam.`)) return;
+    await runAction({
+      label: "Block sender",
+      success: `${address} is blocked`,
+      successAction: undoAction(() => postJson("/api/blocked-senders", { email: address }, { method: "DELETE" })),
+      run: () => postJson("/api/blocked-senders", { email: address }),
+    });
+  };
+
+  const handlePrintMessage = (msg: FullMessage) =>
+    printMail({
+      html: msg.bodyHtml,
+      text: msg.bodyText,
+      loadRemoteImages,
+      imageToken,
+      print: {
+        subject: msg.subject || "(No Subject)",
+        lines: [
+          ["From", msg.fromName ? `${msg.fromName} <${msg.fromAddress}>` : msg.fromAddress],
+          ["To", parseAddressesForDisplay(msg.toAddresses).join(", ")],
+          ["Date", format(parseISO(msg.date), "PPPP p")],
+        ],
+      },
+    });
+
+  const openRules = (draft: RuleInput | null) => {
+    setRuleDraft(draft);
+    setAccountModalTab("rules");
+    setIsAccountModalOpen(true);
+  };
 
   const handleViewAction = async (action: "mark-read" | "delete") => {
     const view = currentView === "drafts" || currentView === "sent" ? "all" : currentView;
@@ -2045,6 +2121,12 @@ export default function OmniMailApp() {
   shortcutHandlers.current = (action) => {
     if (currentTab !== "mail") return;
     if (action === "help") return setIsShortcutHelpOpen(true);
+    if (action === "undo") {
+      const last = getToasts().findLast((t) => t.action?.label === "Undo");
+      if (!last) return;
+      toast.dismiss(last.id);
+      return last.action?.onClick();
+    }
     if (action === "compose") {
       setComposerMode("new");
       setComposerDraftMessage(null);
@@ -2147,6 +2229,10 @@ export default function OmniMailApp() {
     }
 
     const idsToProcess = Array.from(selectedMessageIds);
+    const undo =
+      action === "trash" || action === "archive" || action === "inbox" || action === "spam"
+        ? undoMove(idsToProcess)
+        : undefined;
     setIsBatchProcessing(true);
 
     // Optimistic UI updates
@@ -2205,6 +2291,7 @@ export default function OmniMailApp() {
       const ok = await runAction({
         label: labels[action][0],
         success: labels[action][1],
+        successAction: undo,
         loading: n > 20 ? `${labels[action][0]}…` : undefined,
         run: () =>
           postJson("/api/messages/batch", {
@@ -2227,20 +2314,7 @@ export default function OmniMailApp() {
 
   const customFolderTargets = useMemo(() => {
     return folders
-      .filter(
-        (f) =>
-          f.specialUse !== "\\Inbox" &&
-          f.specialUse !== "\\Sent" &&
-          f.specialUse !== "\\Trash" &&
-          f.specialUse !== "\\Junk" &&
-          f.specialUse !== "\\Drafts" &&
-          f.specialUse !== "\\Archive" &&
-          f.specialUse !== "\\Flagged" &&
-          f.name !== "[Gmail]" &&
-          f.path !== "[Gmail]" &&
-          f.name !== "[Google Mail]" &&
-          f.path !== "[Google Mail]",
-      )
+      .filter((f) => holdsMail(f) && !isStarredFolder(f) && roleOf(f) === null)
       .map((f) => {
         const acc = accounts.find((a) => a.id === f.accountId);
         const cleanName = f.name.replace(/^\[Gmail\]\/?/i, "").trim();
@@ -2263,6 +2337,7 @@ export default function OmniMailApp() {
   ) => {
     if (ids.length === 0 || isBatchProcessing) return;
     const idsSet = new Set(ids);
+    const undo = undoMove(ids);
     setIsBatchProcessing(true);
 
     // Optimistic UI updates
@@ -2300,6 +2375,7 @@ export default function OmniMailApp() {
       await runAction({
         label: `Move ${noun} to ${where}`,
         success: `Moved ${noun} to ${where}`,
+        successAction: undo,
         run: () => postJson("/api/messages/batch", payload),
       });
       // Reload either way: on failure this brings the messages back.
@@ -2493,6 +2569,21 @@ export default function OmniMailApp() {
     setExpandedAccounts((prev) => ({ ...prev, [accId]: !prev[accId] }));
   };
 
+  const openNewMessage = () => {
+    setComposerInitialBody("");
+    setComposerScheduledEmail(null);
+    setComposerDraftMessage(null);
+    setComposerMode("new");
+    setIsComposerOpen(true);
+  };
+  const openFolder = folders.find((f) => f.id === selectedFolderId);
+  const viewTitle =
+    currentTab === "calendar"
+      ? "Calendar"
+      : openFolder
+        ? (SYSTEM_FOLDERS.find(([role]) => role === roleOf(openFolder))?.[1] ?? openFolder.name.replace(/^\[Gmail\]\/?/i, ""))
+        : currentView === "inbox" ? "All Inboxes" : currentView.charAt(0).toUpperCase() + currentView.slice(1);
+
   if (!authChecked) {
     return (
       <div className="min-h-screen w-screen bg-slate-950 flex flex-col items-center justify-center text-slate-400 gap-3 select-none">
@@ -2510,11 +2601,21 @@ export default function OmniMailApp() {
 
   return (
     <ErrorBoundary>
-      <div className="app-shell flex h-screen w-screen overflow-hidden bg-slate-900 text-slate-100 select-none">
+      <div className="app-shell flex h-dvh w-screen overflow-hidden bg-slate-900 text-slate-100 select-none">
         {/* ========================================================================= */}
         {/* 1. LEFT PANE / SIDEBAR NAVIGATION */}
         {/* ========================================================================= */}
-        <aside className="w-64 bg-slate-900 border-r border-slate-800 flex flex-col shrink-0">
+        <header className="app-topbar">
+          <button type="button" className="app-topbar-button" aria-label="Open menu" aria-expanded={isNavOpen} onClick={() => setIsNavOpen(true)}>
+            <Menu className="size-5" aria-hidden="true" />
+          </button>
+          <span className="flex-1 truncate text-sm font-semibold text-white">{viewTitle}</span>
+          <button type="button" className="app-topbar-button" aria-label="New message" onClick={openNewMessage}>
+            <PenLine className="size-5" aria-hidden="true" />
+          </button>
+        </header>
+        {isNavOpen && <div className="app-scrim" onClick={() => setIsNavOpen(false)} />}
+        <aside data-open={isNavOpen || undefined} aria-label="Mailboxes" className="app-nav w-64 bg-slate-900 border-r border-slate-800 flex flex-col shrink-0">
           {/* Top App Title & Real-time Live Status */}
           <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-800">
             <div className="flex items-center gap-2.5">
@@ -3043,16 +3144,22 @@ export default function OmniMailApp() {
                             </div>
 
                             {/* 2. User-Created Labels / Custom Folders */}
-                            {userLabels.length > 0 && (
+                            {(
                               <div className="pt-2 border-t border-slate-800/70 space-y-0.5">
                                 <div className="px-2 py-0.5 flex items-center justify-between text-[10px] font-bold text-slate-500 uppercase tracking-wider select-none">
                                   <span className="flex items-center gap-1.5 text-slate-400">
                                     <Tag className="w-3 h-3 text-slate-400" />
-                                    <span>Labels</span>
+                                    <span>Folders</span>
                                   </span>
-                                  <span className="text-[9px] text-slate-500 px-1 py-0.2 rounded bg-slate-800 font-mono">
-                                    {userLabels.length}
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setFolderTask({ mode: "create", accountId: acc.id })}
+                                    className="grid size-6 place-items-center rounded text-slate-400 hover:bg-slate-800 hover:text-white"
+                                    title="New folder"
+                                    aria-label={`New folder in ${acc.label}`}
+                                  >
+                                    <Plus className="size-3.5" />
+                                  </button>
                                 </div>
 
                                 {userLabels.map((f) => {
@@ -3070,8 +3177,8 @@ export default function OmniMailApp() {
                                   const leafName = parts[parts.length - 1];
 
                                   return (
+                                    <div key={f.id} className="folder-row">
                                     <button
-                                      key={f.id}
                                       onClick={() => {
                                         setSelectedAccountId(acc.id);
                                         handleNavigateFolder("folder", f.id);
@@ -3122,6 +3229,8 @@ export default function OmniMailApp() {
                                         </span>
                                       )}
                                     </button>
+                                    <FolderMenu folder={f} onTask={setFolderTask} />
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -3180,7 +3289,7 @@ export default function OmniMailApp() {
         {/* 2. CALENDAR VIEW OR EMAIL SPLIT PANE */}
         {/* ========================================================================= */}
         {currentTab === "calendar" ? (
-          <main className="flex-1 h-full overflow-hidden bg-white text-slate-800">
+          <main className="app-main flex-1 min-w-0 h-full overflow-hidden bg-white text-slate-800">
             <CalendarView
               onRefreshTrigger={loadAccountsAndFolders}
               initialDate={calendarInitialDate}
@@ -3299,11 +3408,11 @@ export default function OmniMailApp() {
             </div>
           </main>
         ) : (
-          <main className="flex-1 flex h-full overflow-hidden bg-slate-50 text-slate-800">
+          <main data-reading={selectedMessageId ? true : undefined} className="app-main app-panes flex-1 min-w-0 flex h-full overflow-hidden bg-slate-50 text-slate-800">
             {/* ===================================================================== */}
             {/* MIDDLE PANE: MESSAGE LIST */}
             {/* ===================================================================== */}
-            <div className="w-96 border-r border-slate-200 bg-white flex flex-col shrink-0">
+            <div className="app-list w-96 border-r border-slate-200 bg-white flex flex-col shrink-0">
               {/* Desktop Notification Enable Banner */}
               {notificationPermission === "default" &&
                 !notifBannerDismissed && (
@@ -4169,7 +4278,7 @@ export default function OmniMailApp() {
             {/* ===================================================================== */}
             {/* RIGHT PANE: MESSAGE DETAIL */}
             {/* ===================================================================== */}
-            <div className="flex-1 flex flex-col bg-white overflow-hidden">
+            <div className="app-reader flex-1 min-w-0 flex flex-col bg-white overflow-hidden">
               {!selectedMessageId ? (
                 <div className="flex flex-col items-center justify-center h-full text-slate-400 gap-3">
                   <Mail className="w-12 h-12 text-slate-200 stroke-1" />
@@ -4207,12 +4316,13 @@ export default function OmniMailApp() {
                     <div className="h-0.5 bg-blue-600 animate-pulse w-full shrink-0" />
                   )}
                   {/* Action Bar Header */}
-                  <div className="@container flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 bg-white">
+                  <div className="reader-toolbar @container flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 bg-white">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={handleClearSelectedMessage}
                         className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors md:hidden mr-1"
+                        aria-label="Back to list"
                         title="Back to list"
                       >
                         <ChevronLeft className="w-4 h-4" />
@@ -4479,10 +4589,7 @@ export default function OmniMailApp() {
                       )}
 
                       {currentView === "spam" ||
-                      activeDisplayMessage.folder?.specialUse === "\\Junk" ||
-                      /spam|junk/i.test(
-                        activeDisplayMessage.folder?.name || "",
-                      ) ? (
+                      roleOf(activeDisplayMessage.folder) === "spam" ? (
                         <button
                           onClick={() =>
                             handleNotSpamMessage(activeDisplayMessage.id)
@@ -4539,6 +4646,18 @@ export default function OmniMailApp() {
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
+
+                      {fullMessage?.id === activeDisplayMessage.id && (
+                        <MessageMoreMenu
+                          sender={fullMessage.fromAddress}
+                          hasOriginal={fullMessage.uid > 0}
+                          onPrint={() => handlePrintMessage(fullMessage)}
+                          onDownload={() => void downloadOriginal(fullMessage.id)}
+                          onShowOriginal={() => setSourceMessageId(fullMessage.id)}
+                          onBlockSender={() => void handleBlockSender(fullMessage.fromAddress)}
+                          onCreateRule={() => openRules(ruleForSender(fullMessage.fromAddress))}
+                        />
+                      )}
                     </div>
 
                     <div className="text-xs text-slate-400">
@@ -4576,7 +4695,7 @@ export default function OmniMailApp() {
                   )}
 
                   {/* Email Content Container */}
-                  <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+                  <div className="flex-1 overflow-y-auto px-3 py-4 md:px-6 md:py-5 space-y-4">
                     {/* Subject and Thread Header */}
                     <div className="flex items-center justify-between pb-1 border-b border-slate-100">
                       <div className="flex items-center gap-2">
@@ -4638,8 +4757,7 @@ export default function OmniMailApp() {
 
                     {/* Location Warning Banner if message is in Trash or Spam */}
                     {activeDisplayMessage?.folder &&
-                      (activeDisplayMessage.folder.specialUse === "\\Trash" ||
-                        /trash/i.test(activeDisplayMessage.folder.name || "")) && (
+                      roleOf(activeDisplayMessage.folder) === "trash" && (
                         <div className="p-3 border rounded-lg flex items-center justify-between text-xs bg-rose-50 border-rose-200 text-rose-900 animate-in fade-in-50">
                           <div className="flex items-center gap-2">
                             <Trash2 className="w-4 h-4 text-rose-600 shrink-0" />
@@ -4667,8 +4785,7 @@ export default function OmniMailApp() {
                       )}
 
                     {activeDisplayMessage?.folder &&
-                      (activeDisplayMessage.folder.specialUse === "\\Junk" ||
-                        /spam|junk/i.test(activeDisplayMessage.folder.name || "")) && (
+                      roleOf(activeDisplayMessage.folder) === "spam" && (
                         <div className="p-3 border rounded-lg flex items-center justify-between text-xs bg-amber-50 border-amber-200 text-amber-900 animate-in fade-in-50">
                           <div className="flex items-center gap-2">
                             <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
@@ -4688,6 +4805,7 @@ export default function OmniMailApp() {
                       )}
 
                     {/* Privacy Banner for Tracking Protection */}
+                    {threadHasRemoteImages && (
                     <div
                       className={`p-3 border rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
                         isSenderTrusted
@@ -4783,6 +4901,7 @@ export default function OmniMailApp() {
                         )}
                       </div>
                     </div>
+                    )}
 
                     {/* Translation Status & Error Banners */}
                     {showTranslated[activeDisplayMessage.id] &&
@@ -5164,6 +5283,7 @@ export default function OmniMailApp() {
                                       : msg.bodyText
                                   }
                                   loadRemoteImages={loadRemoteImages}
+                                  imageToken={imageToken}
                                 />
                               </div>
                             </div>
@@ -5309,6 +5429,7 @@ export default function OmniMailApp() {
                                 : activeDisplayMessage.bodyText
                             }
                             loadRemoteImages={loadRemoteImages}
+                                  imageToken={imageToken}
                           />
                         </div>
                       </div>
@@ -5320,7 +5441,7 @@ export default function OmniMailApp() {
                         onSubmit={handleSendQuickReply}
                         className="space-y-2"
                       >
-                        <div className="flex items-center justify-between text-xs text-slate-500 font-semibold">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 font-semibold">
                           <span>
                             Quick Reply to{" "}
                             {quickReplyRecipients?.displayName ||
@@ -5467,6 +5588,7 @@ export default function OmniMailApp() {
             {/* ===================================================================== */}
             {/* RIGHT SIDEBAR: TODAY'S AGENDA (collapsible) */}
             {/* ===================================================================== */}
+            <div className="hidden xl:contents">
             <TodayAgendaSidebar
               isOpen={isAgendaSidebarOpen}
               onToggle={toggleAgendaSidebar}
@@ -5482,20 +5604,41 @@ export default function OmniMailApp() {
                 });
               }}
             />
+            </div>
           </main>
         )}
 
         {/* Account Settings Modal */}
         <ShortcutsDialog open={isShortcutHelpOpen} onClose={() => setIsShortcutHelpOpen(false)} />
+        {sourceMessageId && <SourceDialog messageId={sourceMessageId} onClose={() => setSourceMessageId(null)} />}
+        {folderTask && (
+          <FolderDialog
+            task={folderTask}
+            onClose={() => setFolderTask(null)}
+            onDone={() => {
+              if (folderTask.mode === "delete" && selectedFolderId === folderTask.folder.id) handleNavigateFolder("inbox");
+              loadAccountsAndFolders();
+            }}
+          />
+        )}
         {isAccountModalOpen && (
           <AccountModal
+            folders={folders}
+            ruleDraft={ruleDraft}
+            onMailChanged={() => {
+              loadMessages(true, false);
+              loadAccountsAndFolders();
+            }}
             accounts={accounts}
             initialTab={accountModalTab}
             currentUser={currentUser}
             preferences={preferences}
             onPreferencesChange={updatePreferences}
             onAccountDeleted={() => window.location.reload()}
-            onClose={() => setIsAccountModalOpen(false)}
+            onClose={() => {
+              setIsAccountModalOpen(false);
+              setRuleDraft(null);
+            }}
             onRefresh={() => {
               loadAccountsAndFolders();
               loadMessages(true, false);
@@ -5616,8 +5759,7 @@ export default function OmniMailApp() {
 
             {/* Spam / Not Spam action */}
             {currentView === "spam" ||
-            contextMenu.message.folder?.specialUse === "\\Junk" ||
-            /spam|junk/i.test(contextMenu.message.folder?.name || "") ? (
+            roleOf(contextMenu.message.folder) === "spam" ? (
               <button
                 type="button"
                 onClick={() => {

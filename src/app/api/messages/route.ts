@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { Prisma } from "@prisma/client";
-import { parseSearchQuery } from "@/lib/search-query";
+import { literal, parseSearchQuery } from "@/lib/search-query";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import scheduledEmailWorker from "@/server/scheduled-worker";
 import { messageAccountScope } from "@/lib/account-scope";
 import { viewFilter } from "@/lib/mail-views";
 
 export const dynamic = "force-dynamic";
+
+/** The number asked for, within 1…max; the fallback when it is not a number. */
+const wholeNumber = (value: string | null, fallback: number, max: number) =>
+  Math.min(max, Math.max(1, Number.parseInt(value ?? "", 10) || fallback));
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,11 +25,8 @@ export async function GET(req: NextRequest) {
     const starredOnly = searchParams.get("starredOnly") === "true";
     const hasAttachments = searchParams.get("hasAttachments") === "true";
     const query = searchParams.get("query")?.trim() || undefined;
-    const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
-    const limit = Math.min(
-      1000,
-      Math.max(1, parseInt(searchParams.get("limit") || "50", 10)),
-    );
+    const page = wholeNumber(searchParams.get("page"), 1, 1_000_000);
+    const limit = wholeNumber(searchParams.get("limit"), 50, 1000);
     const skip = (page - 1) * limit;
 
     // Unified views leave out accounts with sync disabled; an explicitly
@@ -96,8 +98,8 @@ export async function GET(req: NextRequest) {
       if (parsed.from) {
         andConditions.push({
           OR: [
-            { fromAddress: { contains: parsed.from, mode: "insensitive" } },
-            { fromName: { contains: parsed.from, mode: "insensitive" } },
+            { fromAddress: { contains: literal(parsed.from), mode: "insensitive" } },
+            { fromName: { contains: literal(parsed.from), mode: "insensitive" } },
           ],
         });
       }
@@ -105,14 +107,14 @@ export async function GET(req: NextRequest) {
       // to:
       if (parsed.to) {
         andConditions.push({
-          toAddresses: { contains: parsed.to, mode: "insensitive" },
+          toAddresses: { contains: literal(parsed.to), mode: "insensitive" },
         });
       }
 
       // subject:
       if (parsed.subject) {
         andConditions.push({
-          subject: { contains: parsed.subject, mode: "insensitive" },
+          subject: { contains: literal(parsed.subject), mode: "insensitive" },
         });
       }
 
@@ -120,9 +122,9 @@ export async function GET(req: NextRequest) {
       if (parsed.body) {
         andConditions.push({
           OR: [
-            { bodyText: { contains: parsed.body, mode: "insensitive" } },
-            { snippet: { contains: parsed.body, mode: "insensitive" } },
-            { bodyHtml: { contains: parsed.body, mode: "insensitive" } },
+            { bodyText: { contains: literal(parsed.body), mode: "insensitive" } },
+            { snippet: { contains: literal(parsed.body), mode: "insensitive" } },
+            { bodyHtml: { contains: literal(parsed.body), mode: "insensitive" } },
           ],
         });
       }
@@ -147,7 +149,7 @@ export async function GET(req: NextRequest) {
 
       if (parsed.filename) {
         attachmentFilter.filename = {
-          contains: parsed.filename,
+          contains: literal(parsed.filename),
           mode: "insensitive",
         };
         hasAttachmentFilter = true;
@@ -181,14 +183,14 @@ export async function GET(req: NextRequest) {
       for (const ex of parsed.excludeWords) {
         andConditions.push({
           NOT: [
-            { subject: { contains: ex, mode: "insensitive" } },
-            { snippet: { contains: ex, mode: "insensitive" } },
-            { bodyText: { contains: ex, mode: "insensitive" } },
-            { fromName: { contains: ex, mode: "insensitive" } },
-            { fromAddress: { contains: ex, mode: "insensitive" } },
+            { subject: { contains: literal(ex), mode: "insensitive" } },
+            { snippet: { contains: literal(ex), mode: "insensitive" } },
+            { bodyText: { contains: literal(ex), mode: "insensitive" } },
+            { fromName: { contains: literal(ex), mode: "insensitive" } },
+            { fromAddress: { contains: literal(ex), mode: "insensitive" } },
             {
               attachments: {
-                some: { filename: { contains: ex, mode: "insensitive" } },
+                some: { filename: { contains: literal(ex), mode: "insensitive" } },
               },
             },
           ],
@@ -196,25 +198,21 @@ export async function GET(req: NextRequest) {
       }
 
       // Free text words: must match anywhere (subject, body, snippet, sender, recipient, attachments)
-      for (const word of parsed.freeWords) {
-        andConditions.push({
-          OR: [
-            { subject: { contains: word, mode: "insensitive" } },
-            { snippet: { contains: word, mode: "insensitive" } },
-            { bodyText: { contains: word, mode: "insensitive" } },
-            { fromAddress: { contains: word, mode: "insensitive" } },
-            { fromName: { contains: word, mode: "insensitive" } },
-            { toAddresses: { contains: word, mode: "insensitive" } },
-            { ccAddresses: { contains: word, mode: "insensitive" } },
-            {
-              attachments: {
-                some: {
-                  filename: { contains: word, mode: "insensitive" },
-                },
-              },
-            },
-          ],
-        });
+      const matchesAnywhere = (text: string): Prisma.MessageWhereInput[] => {
+        const contains = { contains: literal(text), mode: "insensitive" as const };
+        return [
+          { subject: contains },
+          { snippet: contains },
+          { bodyText: contains },
+          { fromAddress: contains },
+          { fromName: contains },
+          { toAddresses: contains },
+          { ccAddresses: contains },
+          { attachments: { some: { filename: contains } } },
+        ];
+      };
+      for (const words of [...parsed.freeWords.map((word) => [word]), ...parsed.anyWords]) {
+        andConditions.push({ OR: words.flatMap(matchesAnywhere) });
       }
     }
 
@@ -292,8 +290,7 @@ export async function GET(req: NextRequest) {
         totalPages: Math.ceil(totalCount / limit),
       },
     });
-  } catch (error: any) {
-    console.error("Failed to fetch messages:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

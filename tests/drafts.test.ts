@@ -1,42 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import prisma from "../src/lib/db";
+import { createFixture } from "./helpers/fixtures";
 import { saveDraft, deleteDraft } from "../src/lib/drafts";
 
-test("saveDraft creates a draft message in the Drafts folder and deleteDraft removes it", async () => {
-  // Find or create a test user
-  let user = await prisma.user.findFirst();
-  if (!user) {
-    user = await prisma.user.create({
-      data: {
-        id: "test-user-draft",
-        email: "test-draft@example.com",
-        name: "Test User",
-      },
-    });
-  }
-
-  // Find or create a test account
-  let account = await prisma.mailAccount.findFirst({
-    where: { userId: user.id },
-  });
-  if (!account) {
-    account = await prisma.mailAccount.create({
-      data: {
-        userId: user.id,
-        label: "Test Account",
-        emailAddress: "me@example.com",
-        imapHost: "localhost",
-        imapPort: 993,
-        imapUser: "me@example.com",
-        imapPassEnc: "enc",
-        smtpHost: "localhost",
-        smtpPort: 587,
-        smtpUser: "me@example.com",
-        smtpPassEnc: "enc",
-      },
-    });
-  }
+test("saveDraft creates a draft message in the Drafts folder and deleteDraft removes it", async (t) => {
+  const { user, account, cleanup } = await createFixture({ tag: "drafts-crud", imapHost: "imap.example.com" });
+  t.after(cleanup);
 
   // 1. Create a draft
   const draft1 = await saveDraft(user.id, {
@@ -85,11 +55,9 @@ test("saveDraft creates a draft message in the Drafts folder and deleteDraft rem
   assert.equal(afterDelete, null);
 });
 
-test("saveDraft preserves reply headers, updates/clears CC and BCC, and clears attachments when empty array is passed", async () => {
-  const user = await prisma.user.findFirst();
-  assert.ok(user);
-  const account = await prisma.mailAccount.findFirst({ where: { userId: user.id } });
-  assert.ok(account);
+test("saveDraft preserves reply headers, updates/clears CC and BCC, and clears attachments when empty array is passed", async (t) => {
+  const { user, account, cleanup } = await createFixture({ tag: "drafts-reply", imapHost: "imap.example.com" });
+  t.after(cleanup);
 
   const replyDraft = await saveDraft(user.id, {
     accountId: account.id,

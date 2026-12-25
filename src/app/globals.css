@@ -331,6 +331,82 @@ body {
   }
 }
 
+/* ---- Shell on narrow screens: sidebar as a drawer, one pane at a time ---- */
+.app-topbar { display: none; }
+.app-topbar-button {
+  display: grid;
+  place-items: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border-radius: 0.5rem;
+  color: white;
+  &:hover { background: oklch(1 0 0 / 0.1); }
+}
+.app-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: oklch(0.15 0.02 260 / 0.55);
+}
+@media (width < 64rem) {
+  .app-shell { flex-direction: column; }
+  .app-topbar {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
+    padding: 0.125rem 0.5rem;
+    padding-block-start: max(0.125rem, env(safe-area-inset-top));
+  }
+  .app-main { block-size: auto; min-block-size: 0; inline-size: 100%; }
+  .app-nav {
+    position: fixed;
+    inset-block: 0;
+    inset-inline-start: 0;
+    z-index: 50;
+    inline-size: min(18rem, 85vw);
+    visibility: hidden;
+    translate: -100% 0;
+    transition: translate 200ms ease, visibility 200ms;
+    &[data-open] { visibility: visible; translate: 0 0; }
+  }
+}
+@media (width < 48rem) {
+  .app-list { inline-size: 100%; border-inline-end: 0; }
+  .app-panes[data-reading] .app-list,
+  .app-panes:not([data-reading]) .app-reader { display: none; }
+}
+/* Fingers need bigger targets than a mouse does. */
+@media (pointer: coarse) {
+  .reader-toolbar { padding-inline: 0.25rem; }
+  .reader-toolbar > :first-child { gap: 0; }
+  .reader-toolbar button { min-inline-size: 2.75rem; min-block-size: 2.75rem; justify-content: center; }
+  .reader-toolbar button:has(> svg:only-child) { display: inline-grid; place-items: center; }
+  .app-nav button { min-block-size: 2.5rem; }
+  .folder-menu-button { inline-size: 2.5rem; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-nav { transition: none; }
+}
+.folder-row {
+  display: flex;
+  align-items: center;
+  & > :first-child { min-inline-size: 0; }
+}
+.folder-menu-button {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: 0.25rem;
+  color: oklch(0.7 0.02 258);
+  &:hover { background: oklch(1 0 0 / 0.1); color: white; }
+  @media (hover: hover) {
+    .folder-row:not(:hover, :focus-within) & { opacity: 0; }
+  }
+}
+
 /* Email bodies are written for white paper, whatever the app theme. */
 .theme-paper {
   color-scheme: light;

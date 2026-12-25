@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 
@@ -27,9 +28,8 @@ export async function GET(req: NextRequest) {
     });
 
     return NextResponse.json({ senders });
-  } catch (error: any) {
-    console.error("Failed to fetch trusted senders:", error);
-    return NextResponse.json({ error: error.message || "Failed to fetch trusted senders" }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -65,9 +65,8 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json({ success: true, sender });
-  } catch (error: any) {
-    console.error("Failed to add trusted sender:", error);
-    return NextResponse.json({ error: error.message || "Failed to add trusted sender" }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -114,8 +113,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    console.error("Failed to delete trusted sender:", error);
-    return NextResponse.json({ error: error.message || "Failed to delete trusted sender" }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

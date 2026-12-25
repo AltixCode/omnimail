@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import { getCurrentUser } from "@/lib/auth";
 import {
   registerDeviceToken,
@@ -17,9 +18,8 @@ export async function GET(req: NextRequest) {
 
     const devices = await getUserDeviceTokens(user.id);
     return NextResponse.json({ success: true, devices });
-  } catch (error: any) {
-    console.error("GET /api/devices error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -46,9 +46,8 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json({ success: true, device });
-  } catch (error: any) {
-    console.error("POST /api/devices error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -73,8 +72,7 @@ export async function DELETE(req: NextRequest) {
 
     await unregisterDeviceToken(user.id, token);
     return NextResponse.json({ success: true, message: "Device unregistered" });
-  } catch (error: any) {
-    console.error("DELETE /api/devices error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

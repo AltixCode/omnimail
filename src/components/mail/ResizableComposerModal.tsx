@@ -143,7 +143,7 @@ export function ResizableComposerModal({
       )}
 
       <div
-        className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/25 backdrop-blur-[1px] transition-opacity ${
+        className={`fixed inset-0 z-50 flex items-center justify-center p-1.5 sm:p-4 bg-black/25 backdrop-blur-[1px] transition-opacity ${
           isDraggingHandle ? "select-none cursor-grabbing" : ""
         } ${isMinimized ? "hidden" : ""}`}
         aria-hidden={isMinimized}
@@ -153,8 +153,8 @@ export function ResizableComposerModal({
         ref={containerRef}
         style={
           isMaximized
-            ? { width: "calc(100vw - 24px)", height: "calc(100vh - 24px)" }
-            : { width: `${dimensions.width}px`, height: `${dimensions.height}px` }
+            ? { width: "calc(100vw - 24px)", height: "calc(100dvh - 24px)" }
+            : { width: `min(${dimensions.width}px, 100%)`, height: `min(${dimensions.height}px, 100%)` }
         }
         className="relative bg-white rounded-2xl shadow-2xl border border-slate-200/90 flex flex-col overflow-hidden animate-in fade-in-50 zoom-in-95 transition-[width,height] duration-75"
       >

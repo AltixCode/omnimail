@@ -1,5 +1,5 @@
 import { retryWithBackoff } from "./retry";
-import { toast } from "./toast";
+import { toast, type ToastAction } from "./toast";
 
 /**
  * Every user action in the web app goes through runAction:
@@ -71,6 +71,8 @@ export interface RunActionOptions<T> {
   success?: string | ((result: T) => string | null) | null;
   /** Extra success line, e.g. "Saved to Sent". */
   successDescription?: (result: T) => string | undefined;
+  /** A button on the success toast, e.g. Undo. It stays longer then. */
+  successAction?: ToastAction;
   /** Show a spinner toast while running (for slow actions like Send). */
   loading?: string;
   retryDelaysMs?: number[];
@@ -108,7 +110,12 @@ export async function runAction<T>(opts: RunActionOptions<T>): Promise<T | undef
     const msg =
       typeof opts.success === "function" ? opts.success(result) : opts.success === undefined ? `${opts.label}: done` : opts.success;
     if (msg) {
-      toast.success(msg, { id: toastId, description: opts.successDescription?.(result) });
+      toast.success(msg, {
+        id: toastId,
+        description: opts.successDescription?.(result),
+        action: opts.successAction,
+        duration: opts.successAction && 8000,
+      });
     } else {
       toast.dismiss(toastId);
     }

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
 import imapWorkerPool from "@/server/imap-worker";
@@ -44,8 +45,8 @@ export async function DELETE(
     });
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -200,8 +201,7 @@ export async function PATCH(
 
     const { imapPassEnc: _imapPass, smtpPassEnc: _smtpPass, caldavPassEnc: _calPass, ...safeAccount } = updated;
     return NextResponse.json({ success: true, account: safeAccount });
-  } catch (error: any) {
-    console.error("Failed to update account:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

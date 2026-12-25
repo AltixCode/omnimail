@@ -1,6 +1,9 @@
 "use client";
 
 import { PreferencesPanel } from "@/components/settings/PreferencesPanel";
+import { RulesPanel } from "@/components/settings/RulesPanel";
+import { VacationPanel } from "@/components/settings/VacationPanel";
+import type { RuleInput } from "@/lib/mail-rules";
 import type { Preferences } from "@/lib/preferences";
 import React, { useState, useEffect } from "react";
 import {
@@ -84,11 +87,15 @@ interface AccountModalProps {
   accounts: Account[];
   onClose: () => void;
   onRefresh: () => void;
-  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences";
+  initialTab?: "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences" | "rules" | "vacation";
   currentUser?: { id: string; email: string; name?: string | null } | null;
   onAccountDeleted?: () => void;
   preferences: Preferences;
   onPreferencesChange: (patch: Partial<Preferences>) => void;
+  folders: React.ComponentProps<typeof RulesPanel>["folders"];
+  /** Opens the rules tab with this rule filled in. */
+  ruleDraft?: RuleInput | null;
+  onMailChanged: () => void;
 }
 
 export function AccountModal({
@@ -100,9 +107,12 @@ export function AccountModal({
   onAccountDeleted,
   preferences,
   onPreferencesChange,
+  folders,
+  ruleDraft,
+  onMailChanged,
 }: AccountModalProps) {
   const [activeTab, setActiveTab] = useState<
-    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences"
+    "list" | "add" | "notifications" | "sync" | "images" | "timezone" | "backup" | "ai" | "account" | "activity" | "preferences" | "rules" | "vacation"
   >(initialTab);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState<string>("");
@@ -1119,6 +1129,19 @@ export function AccountModal({
           >
             Preferences
           </button>
+          {([["rules", "Rules & blocked"], ["vacation", "Vacation reply"]] as const).map(([tab, label]) => (
+            <button
+              key={tab}
+              onClick={() => setActiveTab(tab)}
+              className={`shrink-0 whitespace-nowrap pb-2.5 px-4 text-xs font-semibold border-b-2 transition-colors ${
+                activeTab === tab
+                  ? "border-blue-600 text-blue-600"
+                  : "border-transparent text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
           <button
             onClick={() => {
               resetForm();
@@ -1279,7 +1302,7 @@ export function AccountModal({
         </div>
 
         {/* Content Area */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-4 md:p-6">
           {activeTab === "preferences" && (
             <PreferencesPanel
               preferences={preferences}
@@ -1288,6 +1311,10 @@ export function AccountModal({
               onAccountsChanged={onRefresh}
             />
           )}
+          {activeTab === "rules" && (
+            <RulesPanel accounts={accounts} folders={folders} draft={ruleDraft} onMailChanged={onMailChanged} />
+          )}
+          {activeTab === "vacation" && <VacationPanel accounts={accounts} />}
           {activeTab === "list" && (
             <div className="space-y-3">
               {accounts.length === 0 ? (

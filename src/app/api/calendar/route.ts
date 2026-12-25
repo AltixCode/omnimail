@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
+import { BadRequestError, UpstreamError } from "@/lib/bad-request";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import caldavWorker, { hasCalendarSupport, isGoogleAccount } from "@/server/caldav-worker";
@@ -6,17 +8,9 @@ import ICAL from "ical.js";
 import eventBus from "@/server/event-bus";
 import { CALENDAR_PALETTE } from "@/lib/calendar-colors";
 import { icalTimeToUTC, normalizeTimezone } from "@/lib/timezone";
+import { eventTimes, newEventIcs } from "@/lib/event-ics";
+import { escapeHtml } from "@/lib/email-quote";
 import { sendEmail } from "@/server/smtp-dispatcher";
-import { format } from "date-fns";
-
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +22,9 @@ export async function GET(req: NextRequest) {
     const accountId = searchParams.get("accountId") || undefined;
     const startStr = searchParams.get("start");
     const endStr = searchParams.get("end");
+    if ([startStr, endStr].some((day) => day && Number.isNaN(Date.parse(day)))) {
+      throw new BadRequestError("start and end have to be dates");
+    }
 
     const userAccounts = await prisma.mailAccount.findMany({
       where: {
@@ -226,31 +223,8 @@ export async function GET(req: NextRequest) {
       }
 
       if (!ev.rrule) {
-        let finalStart = ev.startDate;
-        let finalEnd = ev.endDate;
-        if (comp) {
-          try {
-            const vcomp = comp.name === "vevent" ? comp : comp.getFirstSubcomponent("vevent");
-            if (vcomp) {
-              const dtstart = vcomp.getFirstProperty("dtstart");
-              const dtend = vcomp.getFirstProperty("dtend");
-              if (dtstart) {
-                const converted = icalTimeToUTC(dtstart.getFirstValue(), tzid);
-                if (converted.date) finalStart = converted.date;
-                if (!tzid && converted.timezone) tzid = converted.timezone;
-              }
-              if (dtend) {
-                const converted = icalTimeToUTC(dtend.getFirstValue(), tzid);
-                if (converted.date) finalEnd = converted.date;
-              }
-            }
-          } catch {}
-        }
-
         finalEvents.push({
           ...ev,
-          startDate: finalStart,
-          endDate: finalEnd,
           timezone: tzid,
         });
         continue;
@@ -284,13 +258,17 @@ export async function GET(req: NextRequest) {
           : (ev.endDate.getTime() - ev.startDate.getTime());
         const iter = icalEvent.iterator();
         let next: any;
-        let occurrenceCount = 0;
-        const maxOccurrences = 400;
+        // Dates before the range are only stepped over: they may not use up the
+        // limit on what is shown, or a series ends for good after 400 dates.
+        let shown = 0;
+        let steps = 0;
+        const maxShown = 400;
+        const maxSteps = 20_000;
 
-        while ((next = iter.next()) && occurrenceCount < maxOccurrences) {
+        while (shown < maxShown && steps++ < maxSteps && (next = iter.next())) {
           const { date: occDate } = icalTimeToUTC(next, tzid);
           if (occDate > rangeEnd) break;
-          if (occDate >= rangeStart) {
+          if (occDate.getTime() + durationMs >= rangeStart.getTime()) {
             const dateKey = `${ev.uid}_${occDate.toISOString().slice(0, 10)}`;
             if (!exceptionMap.has(dateKey)) {
               finalEvents.push({
@@ -301,8 +279,8 @@ export async function GET(req: NextRequest) {
                 timezone: tzid,
               });
             }
+            shown++;
           }
-          occurrenceCount++;
         }
       } catch (err) {
         console.error("Error expanding event recurrence:", ev.summary, err);
@@ -314,9 +292,8 @@ export async function GET(req: NextRequest) {
 
     finalEvents.sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
     return NextResponse.json({ calendars, events: finalEvents });
-  } catch (error: any) {
-    console.error("Error fetching calendar:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -427,67 +404,31 @@ export async function POST(req: NextRequest) {
     }
 
     const eventUid = `omnimail-${Date.now()}-${Math.random().toString(36).slice(2, 9)}@omnimail.app`;
-    const startD = new Date(startDate);
-    const endD = new Date(endDate);
-
-    const formatIcalDate = (d: Date, allDay?: boolean) => {
-      if (allDay) {
-        return d.toISOString().slice(0, 10).replace(/-/g, "");
-      }
-      return d.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
-    };
-
-    const dtStamp = formatIcalDate(new Date());
-    const dtStart = formatIcalDate(startD, isAllDay);
-    const dtEnd = formatIcalDate(endD, isAllDay);
-
-    const dtStartLine = isAllDay
-      ? `DTSTART;VALUE=DATE:${dtStart}`
-      : `DTSTART:${dtStart}`;
-    const dtEndLine = isAllDay
-      ? `DTEND;VALUE=DATE:${dtEnd}`
-      : `DTEND:${dtEnd}`;
-
-    const lines = [
-      "BEGIN:VCALENDAR",
-      "VERSION:2.0",
-      "PRODID:-//OmniMail//EN",
-      "CALSCALE:GREGORIAN",
-      "METHOD:REQUEST",
-      "BEGIN:VEVENT",
-      `UID:${eventUid}`,
-      `DTSTAMP:${dtStamp}`,
-      dtStartLine,
-      dtEndLine,
-      `SUMMARY:${summary.replace(/[\r\n]+/g, " ")}`,
-    ];
-
+    const { start: startD, end: endD } = eventTimes({ startDate, endDate, isAllDay: Boolean(isAllDay) });
     const organizerEmail = calendar.account?.emailAddress;
     const organizerName = calendar.account?.label || organizerEmail;
-    if (organizerEmail) {
-      lines.push(`ORGANIZER;CN="${organizerName.replace(/"/g, "")}":mailto:${organizerEmail}`);
-    }
+    const icsData = newEventIcs({
+      uid: eventUid,
+      summary: String(summary),
+      description: finalDescription || null,
+      location: finalLocation || null,
+      start: startD,
+      end: endD,
+      isAllDay: Boolean(isAllDay),
+      rrule: rrule || null,
+      organizer: organizerEmail ? { name: organizerName, email: organizerEmail } : null,
+      attendees: guestList,
+    });
 
-    for (const g of guestList) {
-      lines.push(
-        `ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN="${g}":mailto:${g}`
-      );
-    }
-
-    if (rrule) {
-      lines.push(`RRULE:${rrule.replace(/^RRULE:/i, "")}`);
-    }
-
-    if (finalDescription) {
-      lines.push(`DESCRIPTION:${finalDescription.replace(/\r?\n/g, "\\n")}`);
-    }
-
-    if (finalLocation) {
-      lines.push(`LOCATION:${finalLocation.replace(/[\r\n]+/g, " ")}`);
-    }
-
-    lines.push("STATUS:CONFIRMED", "END:VEVENT", "END:VCALENDAR");
-    const icsData = lines.join("\r\n");
+    // Written there first: an event only we know about vanishes at the next sync.
+    const pushed = await caldavWorker.pushEventToRemote(targetCalendarId, {
+      uid: eventUid,
+      summary,
+      startDate: startD,
+      endDate: endD,
+      rawIcs: icsData,
+    });
+    if (!pushed.success) throw new UpstreamError(pushed.error);
 
     const newEvent = await prisma.calendarEvent.create({
       data: {
@@ -511,23 +452,16 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    caldavWorker
-      .pushEventToRemote(targetCalendarId, {
-        ...newEvent,
-        rawIcs: icsData,
-        organizer: organizerEmail,
-        attendees: guestList,
-      })
-      .catch((err) => {
-        console.warn("Background CalDAV push error:", err);
-      });
-
     // Send invitations to guests
     if (sendInvites && guestList.length > 0 && calendar.account) {
       try {
+        // Mail has no reader's clock to follow, so the times name their zone.
+        const zone = { timeZone: isAllDay ? "UTC" : (normalizeTimezone(user.timezone) ?? "UTC") };
+        const day = new Intl.DateTimeFormat("en-GB", { ...zone, dateStyle: "full" });
+        const time = new Intl.DateTimeFormat("en-GB", { ...zone, hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
         const dateRangeStr = isAllDay
-          ? format(startD, "EEEE, MMMM d, yyyy (All day)")
-          : `${format(startD, "EEEE, MMMM d, yyyy · p")} – ${format(endD, "p")}`;
+          ? `${day.formatRange(startD, new Date(endD.getTime() - 1))} (all day)`
+          : `${day.format(startD)}, ${time.formatRange(startD, endD)}`;
 
         const inviteHtml = `
           <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
@@ -612,8 +546,7 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json({ success: true, event: newEvent });
-  } catch (error: any) {
-    console.error("Error creating calendar event:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

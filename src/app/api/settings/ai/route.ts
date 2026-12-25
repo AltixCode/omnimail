@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { aiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { DEFAULT_AI_PROXY_URL, DEFAULT_MODEL } from "@/lib/translator";
@@ -19,11 +20,8 @@ export async function GET(req: NextRequest) {
       effectiveUrl: user.aiProxyUrl || DEFAULT_AI_PROXY_URL,
       effectiveModel: user.aiModel || DEFAULT_MODEL,
     });
-  } catch (err: any) {
-    if (err.name === "UnauthenticatedError" || err.status === 401) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    return NextResponse.json({ error: err.message || "Failed to load AI settings" }, { status: 500 });
+  } catch (err) {
+    return aiError(err);
   }
 }
 
@@ -74,11 +72,8 @@ export async function PATCH(req: NextRequest) {
       effectiveUrl: updatedUser.aiProxyUrl || DEFAULT_AI_PROXY_URL,
       effectiveModel: updatedUser.aiModel || DEFAULT_MODEL,
     });
-  } catch (err: any) {
-    if (err.name === "UnauthenticatedError" || err.status === 401) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    return NextResponse.json({ error: err.message || "Failed to update AI settings" }, { status: 500 });
+  } catch (err) {
+    return aiError(err);
   }
 }
 

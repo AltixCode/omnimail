@@ -18,10 +18,21 @@ export function normalizePassword(host: string, password: string): string {
   return password;
 }
 
+type Connector = (account: ImapAccountConfig) => ImapFlow | null;
+let connector: Connector | null = null;
+/** For tests: answers for chosen accounts with an in-memory server. Returns the undo. */
+export function setImapConnector(next: Connector): () => void {
+  const previous = connector;
+  connector = (account) => next(account) ?? previous?.(account) ?? null;
+  return () => void (connector = previous);
+}
+
 export function createImapClient(
   account: ImapAccountConfig,
   timeouts: { connectionTimeout?: number; greetingTimeout?: number; socketTimeout?: number } = {},
 ): ImapFlow {
+  const replaced = connector?.(account);
+  if (replaced) return replaced;
   const client = new ImapFlow({
     host: account.imapHost,
     port: account.imapPort,

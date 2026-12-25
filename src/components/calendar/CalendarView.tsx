@@ -11,7 +11,6 @@ import {
   endOfMonth,
   eachDayOfInterval,
   isSameMonth,
-  isSameDay,
   isToday,
   startOfDay,
   addDays,
@@ -45,6 +44,8 @@ import {
 } from "lucide-react";
 import { CALENDAR_PALETTE } from "@/lib/calendar-colors";
 import { formatTimeDual } from "@/lib/timezone";
+import { eventEnd, eventStart, occursOn } from "@/lib/event-dates";
+import { apiJson, postJson, runAction } from "@/lib/client-actions";
 
 interface CalendarItem {
   id: string;
@@ -68,6 +69,8 @@ interface CalendarEventItem {
   endDate: string;
   isAllDay: boolean;
   timezone?: string | null;
+  rrule?: string | null;
+  rawIcs?: string | null;
   calendar?: {
     id: string;
     name: string;
@@ -84,6 +87,17 @@ interface CalendarViewProps {
   onViewModeChange?: (mode: "month" | "week" | "day" | "agenda") => void;
   onEventSelected?: (eventId: string | null) => void;
 }
+
+/** A moment as the date and time inputs write it, in the person's own time zone. */
+const inputTime = (date: Date) => format(date, "yyyy-MM-dd'T'HH:mm");
+const invitesGuests = (event: CalendarEventItem) => /^ATTENDEE/m.test(event.rawIcs ?? "");
+const nextHour = () => {
+  const at = new Date();
+  at.setHours(at.getHours() + 1, 0, 0, 0);
+  return at;
+};
+/** Half a year on either side, so that paging through months keeps finding events. */
+const rangeAround = (date: Date) => ({ start: startOfMonth(subMonths(date, 3)), end: endOfMonth(addMonths(date, 6)) });
 
 export function CalendarView({
   onRefreshTrigger,
@@ -112,11 +126,13 @@ export function CalendarView({
   const [newEventSummary, setNewEventSummary] = useState<string>("");
   const [newEventCalendarId, setNewEventCalendarId] = useState<string>("");
   const [newEventStartDate, setNewEventStartDate] = useState<string>(
-    new Date().toISOString().slice(0, 16)
+    () => inputTime(nextHour())
   );
   const [newEventEndDate, setNewEventEndDate] = useState<string>(
-    new Date(Date.now() + 3600000).toISOString().slice(0, 16)
+    () => inputTime(new Date(nextHour().getTime() + 3600000))
   );
+  /** Set while the form changes an existing event instead of making one. */
+  const [editing, setEditing] = useState<CalendarEventItem | null>(null);
   const [newEventIsAllDay, setNewEventIsAllDay] = useState<boolean>(false);
   const [newEventLocation, setNewEventLocation] = useState<string>("");
   const [newEventDescription, setNewEventDescription] = useState<string>("");
@@ -172,10 +188,12 @@ export function CalendarView({
     return fallback && fallback !== "#3b82f6" ? fallback : CALENDAR_PALETTE[0];
   };
 
-  const fetchCalendarData = async () => {
+  const loadedRange = useRef(rangeAround(currentDate));
+  const fetchCalendarData = async (quiet = false) => {
+    const { start, end } = loadedRange.current;
     try {
-      setIsLoading(true);
-      const res = await fetch("/api/calendar");
+      if (!quiet) setIsLoading(true);
+      const res = await fetch(`/api/calendar?start=${start.toISOString()}&end=${end.toISOString()}`);
       if (res.ok) {
         const data = await res.json();
         const incomingCals = data.calendars || [];
@@ -206,6 +224,13 @@ export function CalendarView({
   useEffect(() => {
     fetchCalendarData();
   }, []);
+
+  useEffect(() => {
+    const { start, end } = loadedRange.current;
+    if (subMonths(currentDate, 1) >= start && addMonths(currentDate, 1) <= end) return;
+    loadedRange.current = rangeAround(currentDate);
+    fetchCalendarData(true);
+  }, [currentDate]);
 
   useEffect(() => {
     if (initialViewMode && initialViewMode !== viewMode) {
@@ -252,7 +277,7 @@ export function CalendarView({
       consumedInitialEventIdRef.current = initialEventId;
       setSelectedEvent(event);
       onEventSelected?.(event.id);
-      setCurrentDate(parseISO(event.startDate));
+      setCurrentDate(eventStart(event));
       onInitialEventOpened?.();
       return;
     }
@@ -265,7 +290,7 @@ export function CalendarView({
           consumedInitialEventIdRef.current = initialEventId;
           setSelectedEvent(data.event);
           onEventSelected?.(data.event.id);
-          setCurrentDate(parseISO(data.event.startDate));
+          setCurrentDate(eventStart(data.event));
           onInitialEventOpened?.();
         }
       })
@@ -309,6 +334,56 @@ export function CalendarView({
     setNewEventGuests((prev) => prev.filter((g) => g !== emailToRemove));
   };
 
+  const openNewEvent = (start: Date) => {
+    if (editing) {
+      // Leave nothing of the edited event behind in the new one.
+      setEditing(null);
+      setNewEventSummary("");
+      setNewEventLocation("");
+      setNewEventDescription("");
+    }
+    setNewEventIsAllDay(false);
+    setNewEventStartDate(inputTime(start));
+    setNewEventEndDate(inputTime(new Date(start.getTime() + 3600000)));
+    setIsCreateModalOpen(true);
+  };
+
+  const openEditEvent = async (shown: CalendarEventItem) => {
+    // One date of a series is a copy; the form changes the event behind it.
+    const event = shown.rrule
+      ? (await runAction({
+          label: "Open event",
+          success: null,
+          run: () => apiJson<{ event: CalendarEventItem }>(`/api/calendar/${shown.id}`),
+        }))?.event
+      : shown;
+    if (!event) return;
+    const start = eventStart(event);
+    const end = event.isAllDay ? eventEnd(event) : parseISO(event.endDate);
+    setEditing(event);
+    setNewEventSummary(event.summary);
+    setNewEventLocation(event.location ?? "");
+    setNewEventDescription(event.description ?? "");
+    setNewEventIsAllDay(event.isAllDay);
+    // Whole days get usual hours, in case the event is switched to a timed one.
+    setNewEventStartDate(event.isAllDay ? format(start, "yyyy-MM-dd'T'09:00") : inputTime(start));
+    setNewEventEndDate(event.isAllDay ? format(end, "yyyy-MM-dd'T'10:00") : inputTime(end));
+    handleCloseEvent();
+    setIsCreateModalOpen(true);
+  };
+
+  /** The end keeps its distance when the start moves. */
+  const changeStart = (value: string) => {
+    if (!value) return;
+    const next = newEventIsAllDay ? `${value}${newEventStartDate.slice(10)}` : value;
+    const length = new Date(newEventEndDate).getTime() - new Date(newEventStartDate).getTime();
+    setNewEventStartDate(next);
+    setNewEventEndDate(inputTime(new Date(new Date(next).getTime() + Math.max(length, 0))));
+  };
+  const changeEnd = (value: string) => {
+    if (value) setNewEventEndDate(newEventIsAllDay ? `${value}${newEventEndDate.slice(10)}` : value);
+  };
+
   const handleCreateEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEventSummary.trim()) return;
@@ -321,42 +396,45 @@ export function CalendarView({
       }
     }
 
+    const times = newEventIsAllDay
+      ? { startDate: newEventStartDate.slice(0, 10), endDate: newEventEndDate.slice(0, 10) }
+      : { startDate: new Date(newEventStartDate).toISOString(), endDate: new Date(newEventEndDate).toISOString() };
+    const details = {
+      summary: newEventSummary,
+      ...times,
+      isAllDay: newEventIsAllDay,
+      location: newEventLocation,
+      description: newEventDescription,
+    };
     setIsSaving(true);
-    try {
-      const res = await fetch("/api/calendar", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          calendarId: newEventCalendarId,
-          summary: newEventSummary,
-          startDate: new Date(newEventStartDate).toISOString(),
-          endDate: new Date(newEventEndDate).toISOString(),
-          isAllDay: newEventIsAllDay,
-          location: newEventLocation || undefined,
-          description: newEventDescription || undefined,
-          guests: finalGuests,
-          meetingLink: newEventMeetingLink || undefined,
-          sendInvites: newEventSendInvites,
-          rrule: newEventRrule || undefined,
-        }),
-      });
-
-      if (res.ok) {
-        setIsCreateModalOpen(false);
-        setNewEventSummary("");
-        setNewEventLocation("");
-        setNewEventDescription("");
-        setNewEventMeetingLink("");
-        setNewEventGuests([]);
-        setGuestInputText("");
-        setNewEventRrule("");
-        await fetchCalendarData();
-      }
-    } catch (err) {
-      console.error("Error creating event:", err);
-    } finally {
-      setIsSaving(false);
-    }
+    const saved = await runAction({
+      label: "Save event",
+      success: editing ? "Event changed" : "Event added",
+      retryDelaysMs: [],
+      run: () =>
+        editing
+          ? postJson(`/api/calendar/${editing.id}`, details, { method: "PATCH" })
+          : postJson("/api/calendar", {
+              ...details,
+              calendarId: newEventCalendarId,
+              guests: finalGuests,
+              meetingLink: newEventMeetingLink || undefined,
+              sendInvites: newEventSendInvites,
+              rrule: newEventRrule || undefined,
+            }),
+    });
+    setIsSaving(false);
+    if (saved === undefined) return;
+    setIsCreateModalOpen(false);
+    setEditing(null);
+    setNewEventSummary("");
+    setNewEventLocation("");
+    setNewEventDescription("");
+    setNewEventMeetingLink("");
+    setNewEventGuests([]);
+    setGuestInputText("");
+    setNewEventRrule("");
+    await fetchCalendarData(true);
   };
 
   const handleFileSelect = (file: File) => {
@@ -415,17 +493,23 @@ export function CalendarView({
     }
   };
 
-  const handleDeleteEvent = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this event?")) return;
-    try {
-      const res = await fetch(`/api/calendar/${id}`, { method: "DELETE" });
-      if (res.ok) {
-        handleCloseEvent();
-        setEvents((prev) => prev.filter((ev) => ev.id !== id));
-      }
-    } catch (err) {
-      console.error("Error deleting event:", err);
-    }
+  const handleDeleteEvent = async (event: CalendarEventItem, scope: "all" | "occurrence") => {
+    const question =
+      scope === "occurrence"
+        ? `Delete "${event.summary}" on ${format(eventStart(event), "PPP")}? The other dates stay.`
+        : event.rrule
+          ? `Delete every date of "${event.summary}"?`
+          : `Delete "${event.summary}"?`;
+    if (!confirm(question)) return;
+    const done = await runAction({
+      label: "Delete event",
+      success: "Event deleted",
+      retryDelaysMs: [],
+      run: () => apiJson(`/api/calendar/${event.id}?scope=${scope}`, { method: "DELETE" }),
+    });
+    if (done === undefined) return;
+    handleCloseEvent();
+    await fetchCalendarData(true);
   };
 
   // Month navigation days
@@ -459,7 +543,7 @@ export function CalendarView({
   return (
     <div className="flex flex-col h-full bg-slate-50 text-slate-800">
       {/* Calendar Top Navigation Header */}
-      <div className="flex items-center justify-between px-6 py-3.5 bg-white border-b border-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 md:px-6 py-3 bg-white border-b border-slate-200">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-1">
             <button
@@ -478,7 +562,7 @@ export function CalendarView({
             </button>
           </div>
 
-          <h2 className="text-lg font-bold text-slate-900 tracking-tight min-w-[200px]">
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight md:min-w-[200px]">
             {format(currentDate, viewMode === "month" ? "MMMM yyyy" : "MMM d, yyyy")}
           </h2>
 
@@ -491,7 +575,7 @@ export function CalendarView({
         </div>
 
         {/* View Switcher & Action buttons */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-xs font-medium">
             <button
               onClick={() => handleViewModeChange("month")}
@@ -550,7 +634,7 @@ export function CalendarView({
           </button>
 
           <button
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => openNewEvent(nextHour())}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors shadow-sm"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -637,7 +721,7 @@ export function CalendarView({
             {/* Month Day Cells */}
             <div className="grid grid-cols-7 flex-1 auto-rows-fr">
               {monthDays.map((day, idx) => {
-                const dayEvents = displayEvents.filter((ev) => isSameDay(parseISO(ev.startDate), day));
+                const dayEvents = displayEvents.filter((ev) => occursOn(ev, day));
                 const inCurrentMonth = isSameMonth(day, currentDate);
                 const currentDay = isToday(day);
 
@@ -645,9 +729,7 @@ export function CalendarView({
                   <div
                     key={idx}
                     onClick={() => {
-                      setNewEventStartDate(format(day, "yyyy-MM-dd'T'09:00"));
-                      setNewEventEndDate(format(day, "yyyy-MM-dd'T'10:00"));
-                      setIsCreateModalOpen(true);
+                      openNewEvent(new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9));
                     }}
                     className={`min-h-[90px] p-1.5 border-b border-r border-slate-100 flex flex-col cursor-pointer transition-colors hover:bg-slate-50/80 ${
                       !inCurrentMonth ? "bg-slate-50/50 text-slate-400" : "bg-white text-slate-800"
@@ -725,7 +807,7 @@ export function CalendarView({
 
             <div className="grid grid-cols-7 flex-1 divide-x divide-slate-100 p-2 overflow-y-auto">
               {weekDays.map((day, idx) => {
-                const dayEvents = displayEvents.filter((ev) => isSameDay(parseISO(ev.startDate), day));
+                const dayEvents = displayEvents.filter((ev) => occursOn(ev, day));
                 return (
                   <div key={idx} className="flex flex-col gap-1.5 min-h-[300px] px-1">
                     {dayEvents.map((ev) => (
@@ -788,7 +870,7 @@ export function CalendarView({
             </div>
 
             {(() => {
-              const dayEvents = displayEvents.filter((ev) => isSameDay(parseISO(ev.startDate), currentDate));
+              const dayEvents = displayEvents.filter((ev) => occursOn(ev, currentDate));
               if (dayEvents.length === 0) {
                 return (
                   <div className="py-16 text-center text-slate-400 text-xs">
@@ -869,7 +951,7 @@ export function CalendarView({
               </div>
             </div>
             {(() => {
-              const agendaEvents = displayEvents.filter((ev) => parseISO(ev.endDate) >= startOfDay(currentDate));
+              const agendaEvents = displayEvents.filter((ev) => eventEnd(ev) >= startOfDay(currentDate));
               if (agendaEvents.length === 0) {
                 return (
                   <div className="py-16 text-center text-slate-400 text-xs">
@@ -904,7 +986,7 @@ export function CalendarView({
                               <div className="flex items-center gap-2 text-xs text-slate-500 mt-1 flex-wrap">
                                 <span className="flex items-center gap-1 font-medium text-slate-700">
                                   <Clock className="w-3.5 h-3.5 text-slate-400" />
-                                  {format(parseISO(ev.startDate), "EEE, MMM d")} · {timeInfo.localDisplay}
+                                  {format(eventStart(ev), "EEE, MMM d")} · {timeInfo.localDisplay}
                                 </span>
                                 {timeInfo.userTzAbbr && (
                                   <span className="text-[10px] text-slate-400">
@@ -1029,10 +1111,12 @@ export function CalendarView({
                     <div>
                       <div className="font-semibold text-slate-900 text-sm">
                         {selectedEvent.isAllDay
-                          ? `All Day · ${format(parseISO(selectedEvent.startDate), "PPPP")}`
+                          ? `All Day · ${format(eventStart(selectedEvent), "PPPP")}${
+                              occursOn(selectedEvent, addDays(eventStart(selectedEvent), 1)) ? ` – ${format(eventEnd(selectedEvent), "PPPP")}` : ""
+                            }`
                           : `${format(parseISO(selectedEvent.startDate), "PPPP · HH:mm")} - ${format(
                               parseISO(selectedEvent.endDate),
-                              "HH:mm"
+                              occursOn(selectedEvent, addDays(eventStart(selectedEvent), 1)) ? "PPPP · HH:mm" : "HH:mm"
                             )}`}
                       </div>
                       {(() => {
@@ -1123,12 +1207,26 @@ export function CalendarView({
 
               {/* Footer */}
               <div className="flex items-center justify-between pt-3 border-t border-slate-100 shrink-0">
+                <div className="flex flex-wrap gap-1">
+                  {(selectedEvent.rrule
+                    ? ([["occurrence", "Delete this date"], ["all", "Delete all dates"]] as const)
+                    : ([["all", "Delete"]] as const)
+                  ).map(([scope, label]) => (
+                    <button
+                      key={scope}
+                      onClick={() => handleDeleteEvent(selectedEvent, scope)}
+                      className="flex items-center gap-1.5 text-xs text-red-600 hover:text-red-700 font-medium px-2 py-1.5 rounded-lg hover:bg-red-50 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </div>
                 <button
-                  onClick={() => handleDeleteEvent(selectedEvent.id)}
-                  className="flex items-center gap-1.5 text-xs text-red-600 hover:text-red-700 font-medium px-2 py-1 rounded-lg hover:bg-red-50 transition-colors"
+                  onClick={() => void openEditEvent(selectedEvent)}
+                  className="ml-auto mr-2 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Event</span>
+                  Edit
                 </button>
 
                 <button
@@ -1157,7 +1255,7 @@ export function CalendarView({
                   <CalendarIcon className="w-4 h-4" />
                 </div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  Create New Event
+                  {editing ? "Edit Event" : "Create New Event"}
                 </h3>
               </div>
               <button
@@ -1183,8 +1281,15 @@ export function CalendarView({
                 />
               </div>
 
+              {editing && (editing.rrule || invitesGuests(editing)) && (
+                <p className="text-xs text-pretty text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                  {editing.rrule ? "Changes apply to every date of this repeating event. " : ""}
+                  {invitesGuests(editing) ? "Guests are not told about changes." : ""}
+                </p>
+              )}
+
               {/* Calendar Account */}
-              {calendars.length > 0 && (
+              {!editing && calendars.length > 0 && (
                 <div>
                   <label className="block text-slate-600 font-semibold mb-1">
                     Calendar Account *
@@ -1218,7 +1323,7 @@ export function CalendarView({
 
               {/* Date & Time Grid */}
               <div className="space-y-2 bg-slate-50/70 p-3 rounded-xl border border-slate-200/80">
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-slate-600 font-semibold mb-1">
                       Start *
@@ -1231,7 +1336,7 @@ export function CalendarView({
                           ? newEventStartDate.slice(0, 10)
                           : newEventStartDate
                       }
-                      onChange={(e) => setNewEventStartDate(e.target.value)}
+                      onChange={(e) => changeStart(e.target.value)}
                       className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                     />
                   </div>
@@ -1247,7 +1352,8 @@ export function CalendarView({
                           ? newEventEndDate.slice(0, 10)
                           : newEventEndDate
                       }
-                      onChange={(e) => setNewEventEndDate(e.target.value)}
+                      min={newEventIsAllDay ? newEventStartDate.slice(0, 10) : newEventStartDate}
+                      onChange={(e) => changeEnd(e.target.value)}
                       className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                     />
                   </div>
@@ -1268,7 +1374,7 @@ export function CalendarView({
                   </label>
 
                   {/* Recurrence Dropdown */}
-                  <div className="flex items-center gap-1.5">
+                  <div hidden={Boolean(editing)} className="flex items-center gap-1.5 [&[hidden]]:hidden">
                     <Repeat className="w-3.5 h-3.5 text-slate-500" />
                     <select
                       value={newEventRrule}
@@ -1297,7 +1403,7 @@ export function CalendarView({
               </div>
 
               {/* Guests / Attendees */}
-              <div className="space-y-1.5">
+              <div hidden={Boolean(editing)} className="space-y-1.5">
                 <label className="flex items-center justify-between text-slate-600 font-semibold">
                   <span className="flex items-center gap-1.5">
                     <Users className="w-3.5 h-3.5 text-slate-500" />
@@ -1372,22 +1478,22 @@ export function CalendarView({
               </div>
 
               {/* Video Conferencing */}
-              <div className="space-y-1.5">
+              <div hidden={Boolean(editing)} className="space-y-1.5">
                 <label className="flex items-center justify-between text-slate-600 font-semibold">
                   <span className="flex items-center gap-1.5">
                     <Video className="w-3.5 h-3.5 text-blue-600" />
                     <span>Video Conferencing</span>
                   </span>
                   {!newEventMeetingLink && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setNewEventMeetingLink("https://meet.google.com/new")
-                      }
+                    <a
+                      href="https://meet.google.com/new"
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Google makes a new meeting. Copy its link into the field."
                       className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 hover:underline inline-flex items-center gap-1"
                     >
-                      <Plus className="w-3 h-3" /> Add Google Meet
-                    </button>
+                      <Plus className="w-3 h-3" aria-hidden="true" /> Create in Google Meet
+                    </a>
                   )}
                 </label>
                 <div className="relative">
@@ -1396,7 +1502,7 @@ export function CalendarView({
                     type="text"
                     value={newEventMeetingLink}
                     onChange={(e) => setNewEventMeetingLink(e.target.value)}
-                    placeholder="https://meet.google.com/..., Zoom, or Teams URL"
+                    placeholder="Paste a Meet, Zoom or Teams link"
                     className="w-full pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -1454,7 +1560,7 @@ export function CalendarView({
                   <Check className="w-3.5 h-3.5" />
                 )}
                 <span>
-                  {newEventGuests.length > 0 && newEventSendInvites
+                  {!editing && newEventGuests.length > 0 && newEventSendInvites
                     ? "Save & Send Invites"
                     : "Save Event"}
                 </span>

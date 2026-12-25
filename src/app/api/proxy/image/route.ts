@@ -1,69 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
+import { verifyImageToken } from "@/lib/image-token";
+import { fetchRemoteImage, ImageProxyError } from "@/server/image-proxy";
 
 export const dynamic = "force-dynamic";
 
+/** Loads a mail's remote image for the reader, so the sender never sees their address. */
 export async function GET(req: NextRequest) {
+  const { searchParams } = req.nextUrl;
+  if (!verifyImageToken(searchParams.get("t"))) return new NextResponse("Unauthorized", { status: 401 });
   try {
-    const { searchParams } = new URL(req.url);
-    const targetUrl = searchParams.get("url");
-
-    if (!targetUrl) {
-      return new NextResponse("Missing url parameter", { status: 400 });
-    }
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(targetUrl);
-    } catch {
-      return new NextResponse("Invalid URL", { status: 400 });
-    }
-
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      return new NextResponse("Invalid protocol", { status: 400 });
-    }
-
-    // Block private/internal IPs to prevent SSRF
-    const hostname = parsedUrl.hostname.toLowerCase();
-    if (
-      hostname === "localhost" ||
-      hostname.startsWith("127.") ||
-      hostname.startsWith("10.") ||
-      hostname.startsWith("192.168.") ||
-      hostname.startsWith("172.16.") ||
-      hostname.startsWith("172.17.") ||
-      hostname.startsWith("172.18.") ||
-      hostname.startsWith("172.19.") ||
-      hostname.startsWith("172.2") ||
-      hostname.startsWith("172.3") ||
-      hostname.endsWith(".internal") ||
-      hostname.endsWith(".local")
-    ) {
-      return new NextResponse("Forbidden target address", { status: 403 });
-    }
-
-    const response = await fetch(parsedUrl.toString(), {
-      headers: {
-        "User-Agent": "OmniMail-ImageProxy/1.0",
-        Accept: "image/*,*/*;q=0.8",
-      },
-      redirect: "follow",
-    });
-
-    if (!response.ok) {
-      return new NextResponse("Failed to fetch image", { status: response.status });
-    }
-
-    const contentType = response.headers.get("content-type") || "image/jpeg";
-    const arrayBuffer = await response.arrayBuffer();
-
-    return new NextResponse(arrayBuffer, {
+    const { body, contentType } = await fetchRemoteImage(searchParams.get("url") ?? "");
+    return new NextResponse(new Uint8Array(body), {
       headers: {
         "Content-Type": contentType,
-        "Cache-Control": "public, max-age=86400, immutable",
+        "Cache-Control": "private, max-age=86400, immutable",
         "X-Content-Type-Options": "nosniff",
+        // An SVG opened on its own must not run as a page of this site.
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+        "Content-Disposition": "inline; filename=image",
       },
     });
-  } catch (error: any) {
-    return new NextResponse("Error proxying image", { status: 500 });
+  } catch (error) {
+    if (error instanceof ImageProxyError) return new NextResponse(error.message, { status: error.status });
+    return new NextResponse("Error proxying image", { status: 502 });
   }
 }

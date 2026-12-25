@@ -1,5 +1,11 @@
 import prisma from "./db";
 import eventBus from "@/server/event-bus";
+import imapWorkerPool from "@/server/imap-worker";
+import { AttachmentUnavailableError, loadAttachmentBase64 } from "@/server/attachment-content";
+import { isOnServer, newDraftId } from "@/server/draft-upload";
+import { nextPlaceholderUid } from "@/server/sent-copy";
+import { NotFoundError } from "./bad-request";
+import { pickFolder } from "./folder-roles";
 import { cleanRedundantListMarkers } from "./paste-handler";
 
 export interface SaveDraftParams {
@@ -28,20 +34,10 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
   });
 
   if (!account || account.userId !== userId) {
-    throw new Error("Account not found or access denied");
+    throw new NotFoundError("Account not found");
   }
 
-  // Find or create Drafts folder
-  let draftsFolder = await prisma.folder.findFirst({
-    where: {
-      accountId: account.id,
-      OR: [
-        { specialUse: "\\Drafts" },
-        { name: { contains: "Draft", mode: "insensitive" } },
-        { path: { contains: "Draft", mode: "insensitive" } },
-      ],
-    },
-  });
+  let draftsFolder = pickFolder("drafts", await prisma.folder.findMany({ where: { accountId: account.id } }));
 
   if (!draftsFolder) {
     draftsFolder = await prisma.folder.create({
@@ -82,10 +78,19 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
   if (params.draftId) {
     const existing = await prisma.message.findUnique({
       where: { id: params.draftId },
-      include: { account: { select: { userId: true } } },
+      include: { account: true, folder: true, attachments: true },
     });
 
     if (existing && existing.account.userId === userId) {
+      // The server's copy is replaced below, and these bytes exist only there.
+      if (!Array.isArray(params.attachments)) {
+        for (const attachment of existing.attachments) {
+          if (!(await loadAttachmentBase64({ ...attachment, message: existing }))) {
+            throw new AttachmentUnavailableError(`The attachment "${attachment.filename}" could not be read from the mail server.`);
+          }
+        }
+      }
+
       // Update existing draft
       // Delete old attachments whenever an attachments array is provided (including [] to clear)
       if (Array.isArray(params.attachments)) {
@@ -97,6 +102,13 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
       const updated = await prisma.message.update({
         where: { id: existing.id },
         data: {
+          accountId: account.id,
+          folderId: draftsFolder.id,
+          fromAddress: account.emailAddress,
+          fromName: account.label || null,
+          uid: nextPlaceholderUid(),
+          messageId: newDraftId(account.emailAddress),
+          flags: JSON.stringify(["\\Draft"]),
           toAddresses: JSON.stringify(toArray),
           ccAddresses: ccArray.length > 0 ? JSON.stringify(ccArray) : null,
           bccAddresses: bccArray.length > 0 ? JSON.stringify(bccArray) : null,
@@ -105,7 +117,7 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
           bodyHtml: cleanedHtml,
           snippet,
           date: now,
-          hasAttachments,
+          hasAttachments: Array.isArray(params.attachments) ? hasAttachments : existing.attachments.length > 0,
           replyTo: params.inReplyTo || undefined,
           threadId: params.threadId || params.inReplyTo || undefined,
           attachments:
@@ -132,6 +144,11 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
         },
       });
 
+      if (isOnServer(existing)) {
+        await imapWorkerPool.queueAction({ accountId: existing.accountId, action: "delete", folderPath: existing.folder.path, uids: [existing.uid] });
+      }
+      imapWorkerPool.scheduleDraftUpload(account.id);
+
       eventBus.broadcast("message-updated", {
         id: updated.id,
         folderId: updated.folderId,
@@ -146,18 +163,12 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
   }
 
   // Create new draft
-  const lastMsg = await prisma.message.findFirst({
-    where: { folderId: draftsFolder.id },
-    orderBy: { uid: "desc" },
-    select: { uid: true },
-  });
-  const nextUid = (lastMsg?.uid || 0) + 1;
-
   const newDraft = await prisma.message.create({
     data: {
       accountId: account.id,
       folderId: draftsFolder.id,
-      uid: nextUid,
+      uid: nextPlaceholderUid(),
+      messageId: newDraftId(account.emailAddress),
       fromAddress: account.emailAddress,
       fromName: account.label || null,
       toAddresses: JSON.stringify(toArray),
@@ -206,6 +217,8 @@ export async function saveDraft(userId: string, params: SaveDraftParams) {
     },
   });
 
+  imapWorkerPool.scheduleDraftUpload(account.id);
+
   eventBus.broadcast("new-message", {
     id: newDraft.id,
     folderId: newDraft.folderId,
@@ -241,6 +254,10 @@ export async function deleteDraft(userId: string, draftId: string) {
   await prisma.message.delete({
     where: { id: draftId },
   });
+
+  if (isOnServer(message)) {
+    await imapWorkerPool.queueAction({ accountId: message.accountId, action: "delete", folderPath: message.folder.path, uids: [message.uid] });
+  }
 
   // Decrement folder count if greater than 0
   if (message.folder.totalCount > 0) {

@@ -1,5 +1,6 @@
 "use client";
 
+import { eventEnd, eventStart } from "@/lib/event-dates";
 import React, { useState, useEffect, useMemo } from "react";
 import {
   Calendar,
@@ -83,8 +84,8 @@ export function CalendarInviteBanner({
   const [isLoadingSchedule, setIsLoadingSchedule] = useState<boolean>(true);
   const [isScheduleExpanded, setIsScheduleExpanded] = useState<boolean>(false);
 
-  const start = new Date(invite.startDate);
-  const end = new Date(invite.endDate);
+  const start = eventStart(invite);
+  const end = invite.isAllDay ? eventEnd(invite) : new Date(invite.endDate);
 
   const monthShort = start.toLocaleString("en-US", { month: "short" }).toUpperCase();
   const dayNum = start.getDate();
@@ -180,7 +181,7 @@ export function CalendarInviteBanner({
       type: "existing",
       event: ev,
       isConflicting: conflictingEvents.some((c) => c.id === ev.id),
-      sortTime: new Date(ev.startDate).getTime(),
+      sortTime: eventStart({ ...ev, isAllDay: Boolean(ev.isAllDay) }).getTime(),
     }));
 
     items.push({

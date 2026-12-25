@@ -9,7 +9,11 @@ import { previewText } from "@/lib/mail-notification";
 import { isKnownMessageIdentity } from "@/lib/message-deduplication";
 import { logActivity } from "@/lib/activity-log";
 import eventBus from "./event-bus";
-import { adoptSentPlaceholder, dedupeSide, planExpungedMessages } from "./sent-copy";
+import { enqueueAction, runAccountActions, uidsBeingChanged } from "./action-queue";
+import { uploadDrafts } from "./draft-upload";
+import { dropGoneFolders, forgetRebuiltMailbox } from "./folders";
+import { handleIncoming } from "./incoming-mail";
+import { adoptPlaceholder, dedupeSide, isLocalPlaceholderUid, planExpungedMessages } from "./sent-copy";
 
 interface ActiveWorker {
   client: ImapFlow;
@@ -29,6 +33,9 @@ class ImapWorkerPool {
   private workers: Map<string, ActiveWorker> = new Map();
   private inFlightSyncs: Map<string, Promise<SyncResult>> = new Map();
   private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
+  private actionRuns: Map<string, Promise<void>> = new Map();
+  private starting: Set<string> = new Set();
+  private draftTimers: Map<string, NodeJS.Timeout> = new Map();
 
   /** True while sync is enabled for the account; read fresh from the database. */
   private async isSyncEnabled(accountId: string): Promise<boolean> {
@@ -100,6 +107,7 @@ class ImapWorkerPool {
 
       // 0. Process any pending actions (moves, deletes, flags) first
       await this.processActionQueue(account.id);
+      await this.uploadDrafts(account.id);
 
       const client = this.createClient(account);
       await client.connect();
@@ -137,6 +145,7 @@ class ImapWorkerPool {
 
         folderMap.set(mbox.path, folder.id);
       }
+      await dropGoneFolders(account.id, new Set(folderMap.keys()));
 
       // 2. Sync INBOX and other key folders
       let totalNewMessages = 0;
@@ -208,6 +217,8 @@ class ImapWorkerPool {
           try {
             const mailboxStatus = client.mailbox;
             if (!mailboxStatus) continue;
+            await forgetRebuiltMailbox(account.id, folderId, mbox.path, mailboxStatus.uidValidity);
+            const searchedAt = new Date();
 
             // Get existing messages and Tombstones from DB
             const [existing, tombstones] = await Promise.all([
@@ -228,30 +239,25 @@ class ImapWorkerPool {
               { all: true },
               { uid: true },
             );
-            const remoteUids = Array.isArray(uidsResult)
-              ? (uidsResult as number[])
-              : [];
+            // false means the search failed, which says nothing about the mail.
+            if (!Array.isArray(uidsResult)) throw new Error("The mail server did not list the messages");
+            const remoteUids: number[] = uidsResult;
             const remoteUidSet = new Set(remoteUids);
 
             // Fetch seen and flagged UIDs to sync read/unread and starred states from remote
             const [seenResult, flaggedResult] = await Promise.all([
-              client
-                .search({ seen: true }, { uid: true })
-                .catch(() => [] as number[]),
-              client
-                .search({ flagged: true }, { uid: true })
-                .catch(() => [] as number[]),
+              client.search({ seen: true }, { uid: true }).catch(() => false as const),
+              client.search({ flagged: true }, { uid: true }).catch(() => false as const),
             ]);
-            const seenUidSet = new Set(
-              Array.isArray(seenResult) ? (seenResult as number[]) : [],
-            );
-            const flaggedUidSet = new Set(
-              Array.isArray(flaggedResult) ? (flaggedResult as number[]) : [],
-            );
+            const flagsKnown = Array.isArray(seenResult) && Array.isArray(flaggedResult);
+            const seenUidSet = new Set<number>(seenResult || []);
+            const flaggedUidSet = new Set<number>(flaggedResult || []);
+            // The user's own newest changes may not have been on the server yet.
+            const changing = await uidsBeingChanged(account.id, mbox.path, searchedAt);
 
             // 1. Sync flag changes for existing messages (e.g. read/starred in another email client)
             for (const msg of existing) {
-              if (!remoteUidSet.has(msg.uid)) continue;
+              if (!flagsKnown || !remoteUidSet.has(msg.uid) || changing.has(msg.uid)) continue;
 
               const isSeenRemote = seenUidSet.has(msg.uid);
               const isFlaggedRemote = flaggedUidSet.has(msg.uid);
@@ -282,7 +288,10 @@ class ImapWorkerPool {
             // Local Sent placeholders (uid <= 0) are never deleted here: the
             // server has not reported them yet, which is not the same as gone.
             {
-              const expunged = planExpungedMessages(existing, remoteUidSet);
+              const expunged =
+                mailboxStatus.exists === 0
+                  ? existing.filter((m) => !isLocalPlaceholderUid(m.uid))
+                  : planExpungedMessages(existing, remoteUidSet);
               if (expunged.length > 0) {
                 for (const exp of expunged) {
                   try {
@@ -295,6 +304,14 @@ class ImapWorkerPool {
                   } catch {}
                 }
               }
+            }
+
+            // The server no longer has these, so there is nothing left to hide.
+            const settled = [...tombstoneSet].filter((uid) => !remoteUidSet.has(uid));
+            if (settled.length > 0) {
+              await prisma.tombstone.deleteMany({
+                where: { accountId: account.id, folderPath: mbox.path, uid: { in: settled } },
+              });
             }
 
             // 3. Limit to target messages per account setting (default 100)
@@ -312,14 +329,16 @@ class ImapWorkerPool {
             // the same underlying message — isn't downloaded and stored again.
             const emailIdByUid = new Map<number, string>();
             const messageIdByUid = new Map<number, string>();
+            const arrivedByUid = new Map<number, Date>();
             if (missingUids.length > 0) {
               try {
                 const fetched = await client.fetchAll(
                   missingUids,
-                  { uid: true, envelope: true },
+                  { uid: true, envelope: true, internalDate: true },
                   { uid: true },
                 );
                 for (const msg of fetched) {
+                  if (msg.internalDate) arrivedByUid.set(msg.uid, new Date(msg.internalDate));
                   if (msg.emailId) emailIdByUid.set(msg.uid, msg.emailId);
                   if (msg.envelope?.messageId) {
                     messageIdByUid.set(msg.uid, msg.envelope.messageId);
@@ -375,12 +394,9 @@ class ImapWorkerPool {
                 try {
                   const gmailMessageId = emailIdByUid.get(uid) || null;
                   const rfcMessageId = messageIdByUid.get(uid) || null;
-                  // A message we sent and stored before the server reported it:
-                  // take the server's UID instead of downloading a second copy.
-                  if (
-                    specialUse === "\\Sent" &&
-                    (await adoptSentPlaceholder({ folderId, uid, rfcMessageId, gmailMessageId }))
-                  ) {
+                  // A message we sent or moved and stored before the server reported
+                  // it: take the server's UID instead of downloading a second copy.
+                  if (await adoptPlaceholder({ folderId, uid, rfcMessageId, gmailMessageId })) {
                     if (gmailMessageId) knownGmailMessageIds.add(gmailMessageId);
                     if (rfcMessageId) knownRfcMessageIds.add(rfcMessageId);
                     continue;
@@ -453,7 +469,7 @@ class ImapWorkerPool {
                   const isRead = seenUidSet.has(uid);
                   const isStarred = flaggedUidSet.has(uid);
 
-                  const newMessage = await prisma.message.create({
+                  let newMessage = await prisma.message.create({
                     data: {
                       accountId: account.id,
                       folderId,
@@ -502,20 +518,28 @@ class ImapWorkerPool {
 
                   totalNewMessages++;
 
+                  if (specialUse === "\\Inbox") {
+                    newMessage = await handleIncoming(account, newMessage, {
+                      arrivedAt: arrivedByUid.get(uid) ?? date,
+                      headerLines: parsed.headerLines,
+                    });
+                  }
+                  const filedAway = newMessage.folderId !== folderId;
+
                   // Determine if this message is a fresh real-time arrival vs older historical backfill
                   const isRecent =
                     Date.now() - new Date(date).getTime() < 10 * 60 * 1000;
-                  const isBackfill = !isRecent || newMessage.isRead;
+                  const isBackfill = !isRecent || newMessage.isRead || filedAway;
 
                   // Stream new message event in real-time
                   eventBus.broadcast("new-message", {
                     accountId: account.id,
-                    folderId,
+                    folderId: newMessage.folderId,
                     isBackfill,
                     message: {
                       id: newMessage.id,
                       accountId: account.id,
-                      folderId,
+                      folderId: newMessage.folderId,
                       uid: newMessage.uid,
                       messageId: newMessage.messageId,
                       threadId: newMessage.threadId,
@@ -697,11 +721,17 @@ class ImapWorkerPool {
    * Starts an active IMAP connection with IDLE push and/or periodic polling
    */
   async startIdle(accountId: string) {
-    if (this.workers.has(accountId)) {
-      const existing = this.workers.get(accountId)!;
-      if (existing.isIdling || existing.pollingTimer) return;
+    // Every open tab asks for this; a second worker would leak its connection.
+    if (this.workers.has(accountId) || this.starting.has(accountId)) return;
+    this.starting.add(accountId);
+    try {
+      await this.connectWorker(accountId);
+    } finally {
+      this.starting.delete(accountId);
     }
+  }
 
+  private async connectWorker(accountId: string) {
     try {
       const account = await prisma.mailAccount.findUnique({
         where: { id: accountId },
@@ -963,274 +993,45 @@ class ImapWorkerPool {
   }
 
   /**
-   * Processes pending IMAP actions from the persistent queue (delete, move, flags)
+   * Applies queued changes (moves, deletes, flags) on the mail server. Runs of
+   * one account follow each other, so changes arrive in the order they were made.
    */
-  async processActionQueue(targetAccountId?: string) {
-    try {
-      const pendingActions = await prisma.syncActionQueue.findMany({
-        where: {
-          status: "pending",
-          ...(targetAccountId ? { accountId: targetAccountId } : {}),
-        },
-        orderBy: { createdAt: "asc" },
-        take: 50,
-      });
-
-      if (pendingActions.length === 0) return;
-
-      // Group by accountId to reuse client
-      const byAccount = new Map<string, typeof pendingActions>();
-      for (const item of pendingActions) {
-        if (!byAccount.has(item.accountId)) byAccount.set(item.accountId, []);
-        byAccount.get(item.accountId)!.push(item);
-      }
-
-      for (const [accountId, items] of byAccount.entries()) {
-        const account = await prisma.mailAccount.findUnique({
-          where: { id: accountId },
-        });
-        if (!account) continue;
-
-        // No server behind a demo account: the local change already happened.
-        if (isOfflineDemoHost(account.imapHost)) {
-          await prisma.syncActionQueue.updateMany({
-            where: { id: { in: items.map((item) => item.id) } },
-            data: { status: "completed" },
-          });
-          continue;
-        }
-
-        const client = this.createClient(account);
-        try {
-          await client.connect();
-
-          for (const item of items) {
-            let uids: number[] = [];
-            try {
-              uids = JSON.parse(item.uids);
-            } catch {
-              continue;
-            }
-
-            if (!Array.isArray(uids) || uids.length === 0) {
-              await prisma.syncActionQueue.update({
-                where: { id: item.id },
-                data: { status: "completed" },
-              });
-              continue;
-            }
-
-            await prisma.syncActionQueue.update({
-              where: { id: item.id },
-              data: { status: "processing" },
-            });
-
-            try {
-              const lock = await client.getMailboxLock(item.folderPath);
-              try {
-                // Filter out any fake/client-only UIDs (>= 1000000)
-                const realUids = uids.filter((u) => u > 0 && u < 1000000);
-
-                if (realUids.length > 0) {
-                  switch (item.action) {
-                    case "delete": {
-                      await client.messageDelete(realUids, { uid: true });
-                      break;
-                    }
-                    case "trash":
-                    case "archive":
-                    case "inbox":
-                    case "spam":
-                    case "move": {
-                      if (
-                        item.targetPath &&
-                        item.targetPath !== item.folderPath
-                      ) {
-                        try {
-                          await client.messageMove(realUids, item.targetPath, {
-                            uid: true,
-                          });
-                        } catch (moveErr) {
-                          // Fallback to copy & delete
-                          await client.messageCopy(realUids, item.targetPath, {
-                            uid: true,
-                          });
-                          await client.messageDelete(realUids, { uid: true });
-                        }
-                      } else if (item.action === "trash") {
-                        await client.messageDelete(realUids, { uid: true });
-                      }
-                      break;
-                    }
-                    case "mark-read": {
-                      await client.messageFlagsAdd(realUids, ["\\Seen"], {
-                        uid: true,
-                      });
-                      break;
-                    }
-                    case "mark-unread": {
-                      await client.messageFlagsRemove(realUids, ["\\Seen"], {
-                        uid: true,
-                      });
-                      break;
-                    }
-                    case "star": {
-                      await client.messageFlagsAdd(realUids, ["\\Flagged"], {
-                        uid: true,
-                      });
-                      break;
-                    }
-                    case "unstar": {
-                      await client.messageFlagsRemove(realUids, ["\\Flagged"], {
-                        uid: true,
-                      });
-                      break;
-                    }
-                  }
-                }
-
-                await prisma.syncActionQueue.update({
-                  where: { id: item.id },
-                  data: { status: "completed" },
-                });
-                if (realUids.length > 0) {
-                  await logActivity({
-                    userId: account.userId,
-                    accountId,
-                    category: "action",
-                    action: item.action,
-                    status: "success",
-                    message: `${describeAction(item.action)} ${realUids.length} message(s) on the server`,
-                    details: { folder: item.folderPath, target: item.targetPath, uids: realUids.slice(0, 20) },
-                    correlationId: item.id,
-                  });
-                }
-              } finally {
-                lock.release();
-              }
-            } catch (actionErr: any) {
-              console.warn(
-                `[IMAP Action Failed: ${item.action} on ${item.folderPath}]`,
-                actionErr?.message,
-              );
-              const retries = item.retries + 1;
-              await prisma.syncActionQueue.update({
-                where: { id: item.id },
-                data: {
-                  status: retries >= 3 ? "failed" : "pending",
-                  retries,
-                  error: actionErr?.message || String(actionErr),
-                },
-              });
-              await logActivity({
-                userId: account.userId,
-                accountId,
-                category: "action",
-                action: item.action,
-                status: retries >= 3 ? "failure" : "retry",
-                message:
-                  retries >= 3
-                    ? `${describeAction(item.action)} failed on the server after ${retries} attempts: ${actionErr?.message || actionErr}`
-                    : `${describeAction(item.action)} failed on the server; will retry (attempt ${retries} of 3)`,
-                details: { folder: item.folderPath, target: item.targetPath, error: actionErr?.message || String(actionErr) },
-                correlationId: item.id,
-              });
-            }
-          }
-        } catch (connErr: any) {
-          console.warn(
-            `[IMAP Action Queue connection failed for ${account.emailAddress}]:`,
-            connErr,
-          );
-          await logActivity({
-            userId: account.userId,
-            accountId,
-            category: "action",
-            action: "imap-connect",
-            status: "retry",
-            message: `Could not connect to apply ${items.length} pending change(s); they stay queued`,
-            details: { error: connErr?.message || String(connErr) },
-          });
-        } finally {
-          try {
-            await client.logout();
-          } catch {}
-        }
-      }
-    } catch (err) {
-      console.error("Error processing IMAP action queue:", err);
-    }
+  processActionQueue(accountId: string): Promise<void> {
+    return this.runInOrder(accountId, runAccountActions);
   }
 
-  /**
-   * Helper to queue an IMAP action and immediately trigger processing
-   */
-  async queueAction(params: {
-    accountId: string;
-    action: string;
-    folderPath: string;
-    targetPath?: string | null;
-    uids: number[];
-  }) {
-    // 1. Record Tombstones immediately so sync never re-downloads them
-    if (
-      params.action === "delete" ||
-      params.action === "trash" ||
-      params.action === "archive" ||
-      params.action === "spam" ||
-      params.action === "inbox" ||
-      params.action === "move"
-    ) {
-      const realUids = params.uids.filter((u) => u > 0 && u < 1000000);
-      if (realUids.length > 0) {
-        await prisma.tombstone
-          .createMany({
-            data: realUids.map((uid) => ({
-              accountId: params.accountId,
-              folderPath: params.folderPath,
-              uid,
-            })),
-            skipDuplicates: true,
-          })
-          .catch(() => {});
-      }
-    }
+  /** Drafts the mail server does not have yet. In line with the queue, which removes replaced ones. */
+  private uploadDrafts(accountId: string): Promise<void> {
+    clearTimeout(this.draftTimers.get(accountId));
+    this.draftTimers.delete(accountId);
+    return this.runInOrder(accountId, uploadDrafts);
+  }
 
-    // 2. Insert into persistent Queue
-    const queued = await prisma.syncActionQueue.create({
-      data: {
-        accountId: params.accountId,
-        action: params.action,
-        folderPath: params.folderPath,
-        targetPath: params.targetPath || null,
-        uids: JSON.stringify(params.uids),
-        status: "pending",
-      },
-    });
+  /** Uploads drafts once typing has paused, instead of on every autosave. */
+  scheduleDraftUpload(accountId: string, delayMs = 5_000) {
+    clearTimeout(this.draftTimers.get(accountId));
+    const timer = setTimeout(() => void this.uploadDrafts(accountId), delayMs);
+    timer.unref?.();
+    this.draftTimers.set(accountId, timer);
+  }
 
-    // 3. Trigger processing in background
-    this.processActionQueue(params.accountId).catch((err) => {
-      console.warn("Background queue processing error:", err);
-    });
+  private runInOrder(accountId: string, work: typeof runAccountActions): Promise<void> {
+    const run = (this.actionRuns.get(accountId) ?? Promise.resolve())
+      .then(() => work(accountId, (account) => this.createClient(account)))
+      .catch((err) => console.error("Error applying changes to the mail server:", err))
+      .finally(() => {
+        if (this.actionRuns.get(accountId) === run) this.actionRuns.delete(accountId);
+      });
+    this.actionRuns.set(accountId, run);
+    return run;
+  }
 
+  /** Queues a change for the mail server and starts working on it in the background. */
+  async queueAction(params: Parameters<typeof enqueueAction>[0]) {
+    const queued = await enqueueAction(params);
+    void this.processActionQueue(params.accountId);
     return queued;
   }
-}
-
-function describeAction(action: string): string {
-  const map: Record<string, string> = {
-    delete: "Delete",
-    trash: "Move to Trash",
-    archive: "Archive",
-    inbox: "Move to Inbox",
-    spam: "Move to Spam",
-    move: "Move",
-    "mark-read": "Mark read",
-    "mark-unread": "Mark unread",
-    star: "Star",
-    unstar: "Unstar",
-  };
-  return map[action] ?? action;
 }
 
 const globalForImap = globalThis as unknown as {

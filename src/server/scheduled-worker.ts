@@ -1,4 +1,5 @@
 import prisma from "@/lib/db";
+import { BadRequestError, NotFoundError } from "@/lib/bad-request";
 import { sendEmail } from "./smtp-dispatcher";
 import eventBus from "./event-bus";
 import { logActivity } from "@/lib/activity-log";
@@ -344,11 +345,11 @@ export class ScheduledEmailWorker {
     });
 
     if (!existing || existing.userId !== userId) {
-      throw new Error("Scheduled email not found or unauthorized");
+      throw new NotFoundError("Scheduled email not found");
     }
 
     if (existing.status !== "pending") {
-      throw new Error(`Cannot edit scheduled email with status: ${existing.status}`);
+      throw new BadRequestError(`This email can no longer be changed: it is ${existing.status}`);
     }
 
     const data: any = {};
@@ -430,12 +431,12 @@ export class ScheduledEmailWorker {
     });
 
     if (!scheduled || scheduled.userId !== userId) {
-      throw new Error("Scheduled email not found or unauthorized");
+      throw new NotFoundError("Scheduled email not found");
     }
 
     // "failed" is allowed so the user can retry a send that gave up.
     if (scheduled.status !== "pending" && scheduled.status !== "failed") {
-      throw new Error(`Email is already ${scheduled.status}`);
+      throw new BadRequestError(`Email is already ${scheduled.status}`);
     }
 
     await prisma.scheduledEmail.update({
@@ -512,7 +513,7 @@ export class ScheduledEmailWorker {
     });
 
     if (!scheduled || scheduled.userId !== userId) {
-      throw new Error("Scheduled email not found or unauthorized");
+      throw new NotFoundError("Scheduled email not found");
     }
 
     await prisma.scheduledEmail.delete({

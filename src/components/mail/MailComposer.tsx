@@ -2315,8 +2315,8 @@ export function MailComposer({
       )}
 
       {/* Bottom Actions Bar */}
-      <div className="flex items-center justify-between px-4 py-3 bg-slate-50 border-t border-slate-200">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 md:px-4 py-3 bg-slate-50 border-t border-slate-200">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="cursor-pointer p-2 rounded-md hover:bg-slate-200 text-slate-600 transition-colors flex items-center gap-1 text-xs font-medium">
             <Paperclip className="w-4 h-4" />
             <span>Attach File</span>
@@ -2349,7 +2349,7 @@ export function MailComposer({
             </select>
           )}
 
-          <div className="w-[1px] h-4 bg-slate-300 mx-1" />
+          <div className="w-[1px] h-4 bg-slate-300 mx-1 max-md:hidden" />
 
           <button
             type="button"
@@ -2357,7 +2357,7 @@ export function MailComposer({
               setShowAiPromptBar((prev) => !prev);
               setAiError(null);
             }}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-indigo-100/70 text-indigo-700 transition-colors text-xs font-semibold bg-indigo-50 border border-indigo-200/60"
+            className="max-md:hidden flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-indigo-100/70 text-indigo-700 transition-colors text-xs font-semibold bg-indigo-50 border border-indigo-200/60"
             title="Help me write / refine with AI"
           >
             <Sparkles className="w-3.5 h-3.5" />
@@ -2368,7 +2368,7 @@ export function MailComposer({
             type="button"
             onClick={handleAiRephrase}
             disabled={isRephrasing}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-purple-100/70 text-purple-700 transition-colors text-xs font-semibold bg-purple-50 border border-purple-200/60 disabled:opacity-50"
+            className="max-md:hidden flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-purple-100/70 text-purple-700 transition-colors text-xs font-semibold bg-purple-50 border border-purple-200/60 disabled:opacity-50"
             title="Rephrase nicely and professionally"
           >
             {isRephrasing ? (
@@ -2399,7 +2399,7 @@ export function MailComposer({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {mode === "edit-scheduled" ? (
             <>
               <button

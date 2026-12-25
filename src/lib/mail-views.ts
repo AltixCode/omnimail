@@ -1,13 +1,21 @@
 import type { Prisma } from "@prisma/client";
+import { ROLE_NAMES, ROLE_USE, type FolderRole } from "./folder-roles";
 
-const named = (specialUse: string, ...words: string[]): Prisma.MessageWhereInput => ({
+/** The same folders as folderRole() finds, as a database filter. */
+const inRole = (role: FolderRole): Prisma.MessageWhereInput => ({
   folder: {
     OR: [
-      { specialUse },
-      ...words.flatMap((word) => [
-        { name: { contains: word, mode: "insensitive" as const } },
-        { path: { contains: word, mode: "insensitive" as const } },
-      ]),
+      { specialUse: ROLE_USE[role] },
+      ...(role === "archive" ? [{ specialUse: "\\All", OR: [{ path: { startsWith: "[Gmail]" } }, { path: { startsWith: "[Google Mail]" } }] }] : []),
+      {
+        specialUse: null,
+        OR: [
+          { name: { in: ROLE_NAMES[role], mode: "insensitive" as const } },
+          ...ROLE_NAMES[role].flatMap((name) =>
+            ["/", "."].map((d) => ({ path: { endsWith: d + name, mode: "insensitive" as const } })),
+          ),
+        ],
+      },
     ],
   },
 });
@@ -20,16 +28,16 @@ export function viewFilter(view: string, now: Date = new Date()): Prisma.Message
     case "snoozed":
       return { snoozedUntil: { gt: now } };
     case "sent":
-      return named("\\Sent", "Sent");
+      return inRole("sent");
     case "trash":
-      return named("\\Trash", "Trash");
+      return inRole("trash");
     case "spam":
-      return named("\\Junk", "Spam", "Junk");
+      return inRole("spam");
     case "archive":
-      return named("\\Archive", "Archive");
+      return inRole("archive");
     case "drafts":
     case "draft":
-      return named("\\Drafts", "Draft");
+      return inRole("drafts");
     case "inbox":
       return {
         folder: { OR: [{ specialUse: "\\Inbox" }, { path: "INBOX" }, { name: "INBOX" }] },

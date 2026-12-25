@@ -9,6 +9,7 @@ export const SHORTCUTS = [
   { key: "#", action: "delete", label: "Delete" },
   { key: "s", action: "star", label: "Star or unstar" },
   { key: "u", action: "toggle-read", label: "Mark read or unread" },
+  { key: "z", action: "undo", label: "Undo last action" },
   { key: "/", action: "search", label: "Search" },
   { key: "?", action: "help", label: "Show shortcuts" },
 ] as const;

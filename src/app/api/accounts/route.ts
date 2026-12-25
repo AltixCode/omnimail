@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
 import { getOrCreateDefaultUser } from "@/lib/user";
@@ -33,9 +34,8 @@ export async function GET(req: NextRequest) {
     });
 
     return NextResponse.json({ accounts: safeAccounts });
-  } catch (error: any) {
-    console.error("Failed to fetch accounts:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -175,8 +175,7 @@ export async function POST(req: NextRequest) {
         emailAddress: account.emailAddress,
       },
     });
-  } catch (error: any) {
-    console.error("Failed to create account:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

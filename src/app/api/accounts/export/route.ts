@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { apiError } from "@/lib/api-error";
 import prisma from "@/lib/db";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { serializeAccountsForExport } from "@/lib/account-backup";
@@ -37,8 +38,7 @@ export async function GET(req: NextRequest) {
         "Cache-Control": "no-store, max-age=0",
       },
     });
-  } catch (error: any) {
-    console.error("Failed to export accounts:", error);
-    return NextResponse.json({ error: error.message || "Failed to export accounts" }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

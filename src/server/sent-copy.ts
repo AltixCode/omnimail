@@ -81,11 +81,12 @@ export function pickSentFolder<T extends { name: string; path: string; specialUs
 
 export const isLocalPlaceholderUid = (uid: number) => uid <= 0;
 
-let placeholderCounter = 0;
-/** Negative, unique enough per process; real IMAP UIDs are always > 0. */
+let lastPlaceholder = 0;
+/** Negative and never repeated by this process; real IMAP UIDs are always > 0. */
 export function nextPlaceholderUid(): number {
-  placeholderCounter = (placeholderCounter + 1) % 1000;
-  return -(Math.floor(Date.now() / 1000) % 2_000_000) * 1000 - placeholderCounter - 1;
+  const fromClock = -(Math.floor(Date.now() / 1000) % 2_000_000) * 1000 - 1;
+  lastPlaceholder = Math.min(lastPlaceholder - 1, fromClock);
+  return lastPlaceholder;
 }
 
 export async function resolveSentFolder(accountId: string) {
@@ -255,7 +256,7 @@ export async function storeSentCopy(params: {
  * placeholder with the same Message-ID, give it the server UID and report true
  * (the caller then skips downloading a duplicate).
  */
-export async function adoptSentPlaceholder(params: {
+export async function adoptPlaceholder(params: {
   folderId: string;
   uid: number;
   rfcMessageId: string | null;

@@ -1,4 +1,5 @@
 import prisma from "@/lib/db";
+import { apiError } from "@/lib/api-error";
 import { NextRequest, NextResponse } from "next/server";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import scheduledEmailWorker from "@/server/scheduled-worker";
@@ -24,8 +25,8 @@ export async function GET(
       message,
       thread: [message],
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -112,8 +113,8 @@ export async function PATCH(
       success: true,
       scheduledEmail: updated,
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }
 
@@ -140,7 +141,7 @@ export async function DELETE(
     await scheduledEmailWorker.deleteScheduledEmail(cleanId, user.id);
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
   }
 }

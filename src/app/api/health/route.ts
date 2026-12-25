@@ -9,7 +9,7 @@ export async function GET() {
     return NextResponse.json({ status: "ok", timestamp: new Date().toISOString() });
   } catch (error) {
     return NextResponse.json(
-      { status: "error", message: error instanceof Error ? error.message : "Health check failed" },
+      { status: "error", message: "The database does not answer" },
       { status: 500 }
     );
   }

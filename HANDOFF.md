@@ -311,3 +311,21 @@ two 500s on `GET /api/messages?view=inbox`, `User.aiProxyToken` stored unencrypt
 ## Update (2026-12-22): conversation threading
 
 `threadId` was the direct parent (In-Reply-To), so a reply to a reply left the conversation. New mail is now filed under the References root, and the message API walks Message-ID / threadId / References links, which also joins rows stored the old way (no backfill). The inbox list is still one row per mail. Tests: `tests/thread.test.ts`.
+
+## QA round 2026-12-24 (merged to main 2026-12-25; a push to main deploys)
+
+**Deploy note:** schema changes are additive (`db push` applies them at start). Drafts written by older versions are uploaded to the mail server on the first sync.
+
+Fixed: image proxy; drafts erased by a full sync (they had made-up UIDs and never reached the server; now uploaded to the server's Drafts folder, `src/server/draft-upload.ts`); actions lost on just-moved mail; folders matched by name fragments; calendar edits not reaching the server; repeating events undeletable; all-day events on the wrong day; invitation times wrong for other time zones; 500s leaking internals; requests before sign-in.
+
+Added: Undo (toast and `z`), rules, blocked senders, vacation reply, folder create/rename/delete, print, show original / .eml, event editing and one-date delete, phone and tablet layout.
+
+Verified: `tsc`; `next build`; 317 unit tests pass, 6 fail (all need `aiproxy.itsata.com`, unreachable here; they failed before too); Playwright at 375, 768 and 1440 px, phone also dark; real IMAP and CalDAV round trips on the QA mailbox.
+
+UNKNOWN: delivery of mail the QA mailbox sends to itself (SMTP accepts it, it never reaches the inbox; incoming mail was tested by IMAP append). AI features. A vacation reply sent to a real outside sender.
+
+Open: SMTP does not verify TLS certificates (`rejectUnauthorized: false`); the QA mailbox password is in git history, rotate it; new repeating events are stored in UTC and shift an hour at DST changes; guests are not told about edits or deletions; failed pushes of accepted invitations and .ics imports are not shown. Not built: labels, push with no tab open, opening the next message after archive.
+
+Also fixed while testing the app: a repeating event vanished 400 dates after its start, because hidden past dates counted towards the limit (`src/app/api/calendar/route.ts`, test in `tests/calendar-events.test.ts`). "Add Google Meet" filled in `meet.google.com/new`, which opens a different meeting for every guest; it now opens Google in a new tab and you paste the real link.
+
+Mobile: the app now uses all of the new endpoints (`/api/rules`, `/api/blocked-senders`, `/api/accounts/[id]/vacation`, `/api/folders`, `/api/messages/[id]/source`, calendar PATCH and `DELETE ?scope=occurrence`). **Deploy this server before shipping that app build**; against the old server those screens show errors. See the app's own HANDOFF.

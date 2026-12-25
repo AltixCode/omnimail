@@ -28,6 +28,8 @@ model User {
   deviceTokens   DevicePushToken[]
   scheduledEmails ScheduledEmail[]
   activityLogs   ActivityLog[]
+  mailRules      MailRule[]
+  blockedSenders BlockedSender[]
 }
 
 model MailAccount {
@@ -66,8 +68,52 @@ model MailAccount {
   messages       Message[]
   calendars      Calendar[]
   scheduledEmails ScheduledEmail[]
+  vacationSince   DateTime?      // auto-reply is on, for mail that arrived after this; null when off
+  vacationUntil   DateTime?      // last moment the auto-reply answers
+  vacationSubject String?
+  vacationMessage String?
+  vacationReplies VacationReply[]
 
   @@index([userId])
+}
+
+// Who already got the auto-reply, so that nobody gets it with every mail.
+model VacationReply {
+  id        String      @id @default(cuid())
+  accountId String
+  email     String
+  sentAt    DateTime    @default(now())
+  account   MailAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, email])
+}
+
+// What to do with new mail in the inbox, see src/lib/mail-rules.ts.
+model MailRule {
+  id         String   @id @default(cuid())
+  userId     String
+  accountId  String?  // null: every account
+  name       String
+  enabled    Boolean  @default(true)
+  position   Int      @default(0)
+  match      String   @default("all") // "all" | "any"
+  conditions String   // JSON
+  actions    String   // JSON
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, position])
+}
+
+model BlockedSender {
+  id        String   @id @default(cuid())
+  userId    String
+  email     String   // an address, or "@domain" for everyone there
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, email])
 }
 
 model Folder {
@@ -185,6 +231,8 @@ model SyncActionQueue {
   folderPath  String   // e.g. "INBOX"
   targetPath  String?  // destination folder path
   uids        String   // JSON stringified array of number UIDs: "[123, 124]"
+  targetUids  String?  // for moves: the placeholder UIDs the moved rows carry, in the order of uids
+  serverUids  String?  // for finished moves: the UIDs the server gave them, same order, 0 when unknown
   status      String   @default("pending") // "pending" | "processing" | "completed" | "failed"
   retries     Int      @default(0)
   error       String?

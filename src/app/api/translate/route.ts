@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { aiError } from "@/lib/api-error";
 import { getOrCreateDefaultUser } from "@/lib/user";
 import { translateEmail } from "@/lib/translator";
 
@@ -30,14 +31,7 @@ export async function POST(req: NextRequest) {
       },
       translated: translation,
     });
-  } catch (err: any) {
-    if (err.name === "UnauthenticatedError" || err.status === 401) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    console.error("General translation API error:", err);
-    return NextResponse.json(
-      { error: err.message || "Failed to translate content" },
-      { status: 500 },
-    );
+  } catch (err) {
+    return aiError(err);
   }
 }

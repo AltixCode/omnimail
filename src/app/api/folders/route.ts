@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/db";
+import { apiError } from "@/lib/api-error";
+import { folderRole } from "@/lib/folder-roles";
+import { createFolder } from "@/server/folders";
 import { getOrCreateDefaultUser } from "@/lib/user";
 
 export const dynamic = "force-dynamic";
@@ -25,27 +28,11 @@ export async function GET(req: NextRequest) {
     );
     const totalInboxUnread = inboxFolders.reduce((acc, f) => acc + f.unreadCount, 0);
 
-    const spamFolders = activeAccounts.flatMap((a) =>
-      a.folders.filter(
-        (f) =>
-          f.specialUse === "\\Junk" ||
-          f.path.toLowerCase().includes("spam") ||
-          f.name.toLowerCase().includes("spam") ||
-          f.path.toLowerCase().includes("junk") ||
-          f.name.toLowerCase().includes("junk")
-      )
-    );
+    const spamFolders = activeAccounts.flatMap((a) => a.folders.filter((f) => folderRole(f) === "spam"));
     const totalSpamUnread = spamFolders.reduce((acc, f) => acc + f.unreadCount, 0);
     const totalSpamCount = spamFolders.reduce((acc, f) => acc + f.totalCount, 0);
 
-    const draftFolders = activeAccounts.flatMap((a) =>
-      a.folders.filter(
-        (f) =>
-          f.specialUse === "\\Drafts" ||
-          f.path.toLowerCase().includes("draft") ||
-          f.name.toLowerCase().includes("draft")
-      )
-    );
+    const draftFolders = activeAccounts.flatMap((a) => a.folders.filter((f) => folderRole(f) === "drafts"));
     const totalDraftsCount = draftFolders.reduce((acc, f) => acc + f.totalCount, 0);
 
     const starredCount = await prisma.message.count({
@@ -70,7 +57,7 @@ export async function GET(req: NextRequest) {
         syncStatus: a.syncStatus,
         syncActive: a.syncActive,
         lastSyncAt: a.lastSyncAt,
-        folders: a.folders,
+        folders: a.folders.map((f) => ({ ...f, role: folderRole(f) })),
       })),
       unifiedCounts: {
         inboxUnread: totalInboxUnread,
@@ -81,7 +68,17 @@ export async function GET(req: NextRequest) {
         spamCount: totalSpamCount,
       },
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiError(error);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const user = await getOrCreateDefaultUser(req);
+    const { id, accountId, name, path } = await createFolder(user.id, (await req.json()) ?? {});
+    return NextResponse.json({ folder: { id, accountId, name, path } }, { status: 201 });
+  } catch (error) {
+    return apiError(error);
   }
 }
